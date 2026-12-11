@@ -30,6 +30,12 @@ class PayrollLineParser implements ItemProcessor<PayrollLine, ParsedLine> {
 			// In Spring Batch, returning null means "leave this one out".
 			return null;
 		}
+		// An encoding is the rule for turning bytes into letters. If a file isn't UTF-8, Java doesn't fail:
+		// it swaps each byte it can't read for this one character. The real letter is lost, so saving the
+		// row would store a wrong name, and a corrected upload would then be skipped as a duplicate.
+		if (line.text().indexOf('\uFFFD') >= 0) {
+			return new ParsedLine(line.number(), null, "Some characters can't be read. Save the file as UTF-8");
+		}
 		// Not line.split(","): that would cut a quoted name such as "Chen, Ava" in half.
 		String[] values = new DelimitedLineTokenizer().tokenize(line.text()).getValues();
 		String problem = findProblem(values);

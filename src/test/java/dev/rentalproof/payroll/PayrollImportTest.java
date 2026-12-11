@@ -10,6 +10,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -242,6 +243,25 @@ class PayrollImportTest {
 
 			assertProgress(job.get(), "COMPLETED", 2, 0, 0, 2);
 		}
+	}
+
+	@Test
+	void aDamagedNameIsRejectedAndCanBeUploadedAgain() throws Exception {
+		// \u00e9 is an e with an accent. Written as a code, so this test doesn't depend on how this file is saved.
+		String file = PayrollLineParser.HEADER + "\nE1,Jos\u00e9 Silva,75000.00,CASUAL,2026-12-01\n"
+				+ "E2,Leo Kim,80000.00,CASUAL,2026-12-01\n";
+
+		// Excel's plain "CSV" on Windows is often saved like this instead of as UTF-8.
+		String damaged = uploadAndWait("acme", file.getBytes(Charset.forName("windows-1252")));
+		assertProgress(damaged, "COMPLETED", 2, 1, 1, 0);
+		assertThat(db.sql("select line_number || ' ' || reason from import_error").query(String.class).single())
+			.startsWith("2 ")
+			.contains("UTF-8");
+
+		String corrected = uploadAndWait("acme", file.getBytes(StandardCharsets.UTF_8));
+		assertProgress(corrected, "COMPLETED", 2, 1, 0, 1);
+		assertThat(db.sql("select full_name from payroll_record where employee_ref = 'E1'").query(String.class).single())
+			.isEqualTo("Jos\u00e9 Silva");
 	}
 
 	private byte[] generate(int rows, int badEvery) throws Exception {
