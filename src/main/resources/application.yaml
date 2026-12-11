@@ -17,6 +17,10 @@ spring:
         # Lets the PostgreSQL driver join many inserts into one statement, so 1,000 rows don't need
         # 1,000 separate messages. MySQL's version is rewriteBatchedStatements=true.
         reWriteBatchedInserts: true
+        # When an insert fails, the driver's error message includes the rows themselves, and errors get
+        # logged. This leaves the rows out, so names and incomes stay out of our log. The message still
+        # says which rule was broken.
+        logServerErrorDetail: false
 
   batch:
     job:

@@ -20,10 +20,13 @@ import java.util.concurrent.Executors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -46,6 +49,7 @@ import dev.rentalproof.TestcontainersConfiguration;
 @AutoConfigureMockMvc
 @ActiveProfiles("local")
 @Import(TestcontainersConfiguration.class)
+@ExtendWith(OutputCaptureExtension.class)
 class PayrollImportTest {
 
 	@Autowired
@@ -146,6 +150,24 @@ class PayrollImportTest {
 
 		assertThat(db.sql("select status from import_job").query(String.class).list()).hasSize(20)
 			.containsOnly("COMPLETED");
+	}
+
+	@Test
+	void aFailedImportKeepsNamesAndIncomesOutOfTheLog(CapturedOutput output) throws Exception {
+		String file = PayrollLineParser.HEADER + "\nE1,Zelda Private,98765.43,CASUAL,2026-12-01\n";
+		// Our parser catches bad rows, so add a temporary rule that makes PostgreSQL refuse this one.
+		db.sql("alter table payroll_record add constraint refuse_e1 check (employee_ref <> 'E1')").update();
+		String job;
+		try {
+			job = uploadAndWait("acme", file.getBytes(StandardCharsets.UTF_8));
+		}
+		finally {
+			db.sql("alter table payroll_record drop constraint refuse_e1").update();
+		}
+
+		assertProgress(job, "FAILED", 0, 0, 0, 0);
+		// The log must still say what went wrong, or nobody could fix it.
+		assertThat(output).contains("refuse_e1").doesNotContain("Zelda Private").doesNotContain("98765.43");
 	}
 
 	private byte[] generate(int rows, int badEvery) throws Exception {
