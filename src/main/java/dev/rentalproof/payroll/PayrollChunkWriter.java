@@ -1,5 +1,6 @@
 package dev.rentalproof.payroll;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 
@@ -39,7 +40,17 @@ class PayrollChunkWriter implements ItemWriter<ParsedLine> {
 
 	@Override
 	public void write(Chunk<? extends ParsedLine> chunk) {
-		List<? extends ParsedLine> good = chunk.getItems().stream().filter(ParsedLine::isGood).toList();
+		// Inserting a row locks its unique key until the transaction ends. Suppose one import saves E1 then
+		// E2 while another saves E2 then E1: each can end up waiting for the other forever. PostgreSQL
+		// calls that a deadlock and cancels one, which failed the whole import. If everyone saves in the
+		// same order, one simply waits its turn. If an employee is listed twice, the first one still wins,
+		// because sorting keeps equal rows in file order.
+		List<? extends ParsedLine> good = chunk.getItems()
+			.stream()
+			.filter(ParsedLine::isGood)
+			.sorted(Comparator.comparing((ParsedLine line) -> line.row().employeeRef())
+				.thenComparing(line -> line.row().asOfDate()))
+			.toList();
 		List<? extends ParsedLine> bad = chunk.getItems().stream().filter(line -> !line.isGood()).toList();
 
 		// batchUpdate sends all the rows together. One insert per row would spend most of its time

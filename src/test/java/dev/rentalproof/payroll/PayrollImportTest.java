@@ -33,6 +33,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.jayway.jsonpath.JsonPath;
 
@@ -57,6 +58,9 @@ class PayrollImportTest {
 
 	@Autowired
 	JdbcClient db;
+
+	@Autowired
+	TransactionTemplate transaction;
 
 	@Value("${rentalproof.demo-password}")
 	String password;
@@ -170,10 +174,45 @@ class PayrollImportTest {
 		assertThat(output).contains("refuse_e1").doesNotContain("Zelda Private").doesNotContain("98765.43");
 	}
 
+	/**
+	 * A deadlock needs two transactions that each hold a row the other wants. This test plays the part of
+	 * a second import, saving E1 and then E2, so the clash happens every time instead of now and then.
+	 */
+	@Test
+	void importsWithTheSameEmployeesInAnotherOrderDoNotDeadlock() throws Exception {
+		byte[] e2First = (PayrollLineParser.HEADER + "\nE2,Leo Kim,80000.00,CASUAL,2026-12-01\n"
+				+ "E1,Ava Chen,75000.00,CASUAL,2026-12-01\n").getBytes(StandardCharsets.UTF_8);
+
+		try (var pool = Executors.newSingleThreadExecutor()) {
+			var job = transaction.execute(status -> {
+				UUID other = db.sql("""
+						insert into import_job (employer_id, file_name)
+						select id, 'other.csv' from employer where name = 'Acme Pty Ltd' returning id
+						""").query(UUID.class).single();
+				save(other, "E1");
+				var upload = pool.submit(() -> uploadAndWait("acme", e2First));
+				// pg_locks lists who holds or waits for what. Continue once the import is waiting for our E1.
+				await().until(() -> db.sql("select count(*) from pg_locks where not granted").query(Long.class).single() > 0);
+				save(other, "E2");
+				return upload;
+			});
+
+			assertProgress(job.get(), "COMPLETED", 2, 0, 0, 2);
+		}
+	}
+
 	private byte[] generate(int rows, int badEvery) throws Exception {
 		Path file = folder.resolve("payroll.csv");
 		PayrollFileGenerator.generate(file, rows, badEvery);
 		return Files.readAllBytes(file);
+	}
+
+	private void save(UUID job, String employeeRef) {
+		db.sql("""
+				insert into payroll_record
+				  (employer_id, import_job_id, employee_ref, full_name, annual_income, employment_status, as_of_date)
+				select employer_id, id, ?, 'Test Person', 1, 'CASUAL', date '2026-12-01' from import_job where id = ?
+				""").params(employeeRef, job).update();
 	}
 
 	private MockMultipartFile upload(byte[] content) {
