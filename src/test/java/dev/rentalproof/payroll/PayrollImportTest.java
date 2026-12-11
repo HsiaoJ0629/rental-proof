@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Executors;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -128,6 +129,23 @@ class PayrollImportTest {
 		String job = uploadAndWait("acme", generate(10, 0));
 
 		assertThat(uploadDir.resolve(job + ".csv")).doesNotExist();
+	}
+
+	@Test
+	void twoUploadsAtTheSameMomentBothComplete() throws Exception {
+		byte[] file = generate(1, 0);
+		// Whether they clash depends on timing, so one round could pass by luck. Ten make that unlikely.
+		for (int round = 0; round < 10; round++) {
+			try (var pool = Executors.newFixedThreadPool(2)) {
+				var acme = pool.submit(() -> uploadAndWait("acme", file));
+				var globex = pool.submit(() -> uploadAndWait("globex", file));
+				acme.get();
+				globex.get();
+			}
+		}
+
+		assertThat(db.sql("select status from import_job").query(String.class).list()).hasSize(20)
+			.containsOnly("COMPLETED");
 	}
 
 	private byte[] generate(int rows, int badEvery) throws Exception {

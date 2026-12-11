@@ -25,6 +25,12 @@ spring:
     jdbc:
       # Flyway creates the Batch tables (V4), so Batch must not try to.
       initialize-schema: never
+      # The isolation level is how strictly PostgreSQL keeps transactions apart. Batch saves each new
+      # job as SERIALIZABLE, the strictest level: if two jobs start together, PostgreSQL may cancel one
+      # and expect us to retry. We didn't, so valid uploads failed. READ_COMMITTED is PostgreSQL's normal
+      # level. It's safe here because a unique constraint (JOB_INST_UN in V4) still stops the same job
+      # being created twice.
+      isolation-level-for-create: read_committed
 
   task:
     execution:
