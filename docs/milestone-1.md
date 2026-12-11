@@ -28,12 +28,13 @@ bad row to `PayrollFileGenerator` that repeats the previous row's `employee_ref`
 Hint: `GOOD_ROW` can't spot this, because each row looks fine on its own.
 
 **Break it (step 5).** Guess the result before you run each one:
-1. Remove the `unique (...)` line from V2 and run `DatabaseTest`. Which tests fail?
+1. Remove the `unique (...)` line from V2, and the comma at the end of the column above it. Run
+   `DatabaseTest`. Which tests fail?
 2. Remove the `dispatcherTypeMatchers` line, start the app and open `/imports` as `acme`. Which status
    do you get, and why?
 3. After running the app once, edit a comment in V1 and start it again. What does Flyway say?
 
-Undo each change afterwards. For the third, `docker compose down -v` resets the database.
+Undo each change afterwards, and the app will start again.
 
 ## Interview questions
 

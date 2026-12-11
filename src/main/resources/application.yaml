@@ -3,3 +3,45 @@
 spring:
   application:
     name: rental-proof
+
+  servlet:
+    multipart:
+      # Spring allows only 1 MB by default. A million rows is about 50 MB. Keep some limit, or one
+      # huge upload could fill the disk.
+      max-file-size: 200MB
+      max-request-size: 201MB
+
+  datasource:
+    hikari:
+      data-source-properties:
+        # Lets the PostgreSQL driver join many inserts into one statement, so 1,000 rows don't need
+        # 1,000 separate messages. MySQL's version is rewriteBatchedStatements=true.
+        reWriteBatchedInserts: true
+        # When an insert fails, the driver's error message includes the rows themselves, and errors get
+        # logged. This leaves the rows out, so names and incomes stay out of our log. The message still
+        # says which rule was broken.
+        logServerErrorDetail: false
+
+  batch:
+    job:
+      # By default every batch job runs when the app starts. Ours should run only after an upload.
+      enabled: false
+    jdbc:
+      # Flyway creates the Batch tables (V4), so Batch must not try to.
+      initialize-schema: never
+      # The isolation level is how strictly PostgreSQL keeps transactions apart. Batch saves each new
+      # job as SERIALIZABLE, the strictest level: if two jobs start together, PostgreSQL may cancel one
+      # and expect us to retry. We didn't, so valid uploads failed. READ_COMMITTED is PostgreSQL's normal
+      # level. It's safe here because a unique constraint (JOB_INST_UN in V4) still stops the same job
+      # being created twice.
+      isolation-level-for-create: read_committed
+
+  task:
+    execution:
+      pool:
+        # How many imports run at once. Others wait their turn. Each one needs a database connection,
+        # so a high number could leave none for normal requests.
+        core-size: 2
+
+rentalproof:
+  upload-dir: data/uploads
