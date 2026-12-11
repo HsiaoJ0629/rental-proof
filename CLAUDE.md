@@ -5,7 +5,7 @@ and is learning Kafka, Spring Batch and PostgreSQL.
 
 ## Commands
 - All tests (needs Docker): `./mvnw test`
-- Tests that don't need Docker: `./mvnw test -Dtest="SecurityRulesTest,PayrollFileGeneratorTest"`
+- Tests that don't need Docker: `./mvnw test -Dtest="SecurityRulesTest,PayrollFileGeneratorTest,PayrollLineParserTest"`
 - Full check, required before every commit: `powershell -ExecutionPolicy Bypass -File scripts/prove.ps1`
 
 ## Rules

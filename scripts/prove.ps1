@@ -3,7 +3,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 #
-# It grows with each milestone. Now it checks startup, logins, roles and the file generator.
+# It grows with each milestone. Now it checks startup, logins, roles and a real import.
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -36,7 +36,9 @@ docker compose up -d --wait
 Assert-LastCommand 'docker compose'
 
 Write-Host 'Running all tests and building the app...'
-.\mvnw.cmd -q -B package
+# "clean" matters: code editors compile into the same target folder, and Maven can pick up their
+# half-finished classes.
+.\mvnw.cmd -q -B clean package
 Assert-LastCommand 'Build'
 
 Write-Host 'Starting the app (log: target/app.log)...'
@@ -56,6 +58,8 @@ try {
     Test-Result 'agent can log in' 200 (Get-Status '/me' 'agent')
     Test-Result 'agent cannot reach imports' 403 (Get-Status '/imports' 'agent')
     Test-Result 'employer cannot reach verifications' 403 (Get-Status '/verifications' 'acme')
+    # MockMvc can't catch this one: if the error page is blocked, a 404 turns into a 403 (Milestone 1).
+    Test-Result 'unknown import gives 404, not 403' 404 (Get-Status "/imports/$([guid]::NewGuid())" 'acme')
 
     $tables = docker compose exec -T postgres psql -U rentalproof -d rentalproof -tAc `
         "select count(*) from pg_tables where tablename in ('employer','app_user','import_job','payroll_record','import_error')"
@@ -66,6 +70,20 @@ try {
 
     $counts = java src/test/java/dev/rentalproof/payroll/PayrollFileGenerator.java 10000 data/prove.csv 100
     Test-Result 'generator makes a 10,000-row file' 'good=9900 bad=100' $counts
+
+    $import = curl.exe -s -u acme:demo-only -F 'file=@data/prove.csv' http://127.0.0.1:8080/imports | ConvertFrom-Json
+    $deadline = (Get-Date).AddSeconds(60)
+    do {
+        Start-Sleep -Milliseconds 300
+        $progress = curl.exe -s -u acme:demo-only "http://127.0.0.1:8080/imports/$($import.id)" | ConvertFrom-Json
+    } until ($progress.finishedAt -or (Get-Date) -gt $deadline)
+    Test-Result 'import completes' 'COMPLETED' $progress.status
+    # 100 bad rows: 80 are rejected, and 20 repeat an employee, so they count as duplicates.
+    Test-Result 'import rejects 80 rows' 80 $progress.rowsRejected
+    # On the first run the good rows are imported. On later runs they're all duplicates. Either way,
+    # every one must be accounted for.
+    Test-Result 'every other row is accounted for' 9920 ($progress.rowsImported + $progress.rowsDuplicate)
+    Test-Result 'another employer cannot see the import' 404 (Get-Status "/imports/$($import.id)" 'globex')
 }
 finally {
     # Runs even when a check fails, so the app isn't left running in the background.
