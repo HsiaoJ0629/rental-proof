@@ -108,6 +108,7 @@ class ImportService {
 			// Nobody is waiting for this thread, so an error here would disappear if we didn't log it.
 			log.error("Import {} could not start", id, ex);
 			db.sql("update import_job set status = 'FAILED', finished_at = now() where id = ?").param(id).update();
+			uploads.delete(id);
 		}
 	}
 

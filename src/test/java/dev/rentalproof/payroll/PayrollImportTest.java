@@ -1,6 +1,7 @@
 package dev.rentalproof.payroll;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.Matchers.startsWith;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
@@ -15,6 +16,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 
 import org.junit.jupiter.api.AfterEach;
@@ -22,6 +24,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.batch.core.BatchStatus;
+import org.springframework.batch.core.job.JobExecution;
+import org.springframework.batch.core.job.JobInstance;
+import org.springframework.batch.core.job.parameters.JobParametersBuilder;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -61,6 +69,9 @@ class PayrollImportTest {
 
 	@Autowired
 	TransactionTemplate transaction;
+
+	@Autowired
+	ImportStatusListener listener;
 
 	@Value("${rentalproof.demo-password}")
 	String password;
@@ -136,7 +147,44 @@ class PayrollImportTest {
 	void theUploadedFileIsDeletedAfterwards() throws Exception {
 		String job = uploadAndWait("acme", generate(10, 0));
 
-		assertThat(uploadDir.resolve(job + ".csv")).doesNotExist();
+		waitUntilFileIsGone(job);
+	}
+
+	/** The first rule makes the import fail while saving rows. The second stops Batch from starting it. */
+	@ParameterizedTest
+	@CsvSource(delimiter = '|', textBlock = """
+			payroll_record     | annual_income < 0
+			batch_job_instance | job_name <> 'payrollImport'
+			""", quoteCharacter = '"')
+	void theUploadedFileIsDeletedAfterAFailureToo(String table, String rule) throws Exception {
+		String job = withRule(table, rule, () -> uploadAndWait("acme", generate(10, 0)));
+
+		assertThat(db.sql("select status from import_job").query(String.class).single()).isEqualTo("FAILED");
+		waitUntilFileIsGone(job);
+	}
+
+	/**
+	 * If the app is stopped during a long import, the database connection closes first and the result
+	 * can't be saved. The import still says RUNNING, so it needs its file to continue later.
+	 */
+	@Test
+	void theUploadedFileIsKeptIfTheResultCannotBeSaved() throws Exception {
+		UUID job = db.sql("insert into import_job (employer_id, file_name) select min(id), 'a.csv' from employer returning id")
+			.query(UUID.class)
+			.single();
+		Path file = Files.createDirectories(uploadDir).resolve(job + ".csv");
+		Files.writeString(file, "still needed");
+		var execution = new JobExecution(1, new JobInstance(1, "payrollImport"),
+				new JobParametersBuilder().addString("importId", job.toString()).toJobParameters());
+		execution.setStatus(BatchStatus.FAILED);
+
+		try {
+			withRule("import_job", "status <> 'FAILED'", () -> assertThatThrownBy(() -> listener.afterJob(execution)));
+			assertThat(file).exists();
+		}
+		finally {
+			Files.deleteIfExists(file);
+		}
 	}
 
 	@Test
@@ -159,19 +207,14 @@ class PayrollImportTest {
 	@Test
 	void aFailedImportKeepsNamesAndIncomesOutOfTheLog(CapturedOutput output) throws Exception {
 		String file = PayrollLineParser.HEADER + "\nE1,Zelda Private,98765.43,CASUAL,2026-12-01\n";
-		// Our parser catches bad rows, so add a temporary rule that makes PostgreSQL refuse this one.
-		db.sql("alter table payroll_record add constraint refuse_e1 check (employee_ref <> 'E1')").update();
-		String job;
-		try {
-			job = uploadAndWait("acme", file.getBytes(StandardCharsets.UTF_8));
-		}
-		finally {
-			db.sql("alter table payroll_record drop constraint refuse_e1").update();
-		}
+
+		// Our parser catches bad rows, so make PostgreSQL refuse this one.
+		String job = withRule("payroll_record", "employee_ref <> 'E1'",
+				() -> uploadAndWait("acme", file.getBytes(StandardCharsets.UTF_8)));
 
 		assertProgress(job, "FAILED", 0, 0, 0, 0);
 		// The log must still say what went wrong, or nobody could fix it.
-		assertThat(output).contains("refuse_e1").doesNotContain("Zelda Private").doesNotContain("98765.43");
+		assertThat(output).contains("test_rule").doesNotContain("Zelda Private").doesNotContain("98765.43");
 	}
 
 	/**
@@ -213,6 +256,23 @@ class PayrollImportTest {
 				  (employer_id, import_job_id, employee_ref, full_name, annual_income, employment_status, as_of_date)
 				select employer_id, id, ?, 'Test Person', 1, 'CASUAL', date '2026-12-01' from import_job where id = ?
 				""").params(employeeRef, job).update();
+	}
+
+	/** Adds a temporary database rule, so something that normally works is refused. */
+	private <T> T withRule(String table, String rule, Callable<T> action) throws Exception {
+		// "not valid" means existing rows aren't checked, only new ones.
+		db.sql("alter table " + table + " add constraint test_rule check (" + rule + ") not valid").update();
+		try {
+			return action.call();
+		}
+		finally {
+			db.sql("alter table " + table + " drop constraint test_rule").update();
+		}
+	}
+
+	/** The file is deleted just after the result is saved, so it can still be there for a moment. */
+	private void waitUntilFileIsGone(String job) {
+		await().untilAsserted(() -> assertThat(uploadDir.resolve(job + ".csv")).doesNotExist());
 	}
 
 	private MockMultipartFile upload(byte[] content) {

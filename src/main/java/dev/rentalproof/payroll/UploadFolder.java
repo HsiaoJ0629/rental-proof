@@ -1,8 +1,12 @@
 package dev.rentalproof.payroll;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -17,6 +21,8 @@ import org.springframework.stereotype.Component;
 @Component
 class UploadFolder {
 
+	private static final Logger log = LoggerFactory.getLogger(UploadFolder.class);
+
 	private final Path folder;
 
 	UploadFolder(@Value("${rentalproof.upload-dir}") Path folder) {
@@ -25,6 +31,22 @@ class UploadFolder {
 
 	Path fileFor(UUID importId) {
 		return folder.resolve(importId + ".csv");
+	}
+
+	/**
+	 * The file is full of names and salaries, so don't keep it once the import has ended. Save the
+	 * import's result before calling this. If the app is stopped during a long import, the database
+	 * connection closes first and the result can't be saved. That import still says RUNNING, and needs
+	 * its file to continue later.
+	 */
+	void delete(UUID importId) {
+		try {
+			Files.deleteIfExists(fileFor(importId));
+		}
+		catch (IOException ex) {
+			// The import has already ended, so warn instead of changing its result.
+			log.warn("Could not delete the uploaded file for import {}", importId, ex);
+		}
 	}
 
 }
