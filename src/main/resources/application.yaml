@@ -1,0 +1,5 @@
+# Settings for every environment. It has no database address or password on purpose: a deployed app
+# must be given its own, and fails to start without them instead of using a weak default.
+spring:
+  application:
+    name: rental-proof

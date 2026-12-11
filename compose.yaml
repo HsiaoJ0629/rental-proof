@@ -1,0 +1,46 @@
+# Starts PostgreSQL and Kafka on your computer, so you don't have to install either one.
+#
+#   docker compose up -d --wait    start both and wait until they're ready
+#   docker compose stop            stop them and keep the data
+#   docker compose down -v         delete everything and start fresh
+services:
+
+  postgres:
+    # An exact version. With "latest", the database could change without you touching anything.
+    image: postgres:18.7
+    environment:
+      # For made-up data on this computer only. These match application-local.yaml.
+      POSTGRES_DB: rentalproof
+      POSTGRES_USER: rentalproof
+      POSTGRES_PASSWORD: local-only
+    ports:
+      # 127.0.0.1 means only this computer can connect. A plain "5432:5432" would also let in other
+      # devices on your network.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # Keeps the data outside the container, so it survives when the container is recreated.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      # "Started" isn't the same as "ready". This asks whether it accepts connections yet.
+      test: ["CMD-SHELL", "pg_isready -U rentalproof -d rentalproof"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Kafka keeps messages in an ordered log that consumers read at their own speed. The app doesn't use
+  # it until Milestone 3. It's here now so we know the setup works.
+  #
+  # This is one Kafka server, called a "broker". Real systems run at least three and copy each message
+  # between them, so losing one machine loses no data. One broker can't offer that.
+  kafka:
+    image: apache/kafka:4.3.2
+    ports:
+      - "127.0.0.1:9092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 5s
+      timeout: 15s
+      retries: 20
+
+volumes:
+  postgres-data:

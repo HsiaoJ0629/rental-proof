@@ -1,0 +1,15 @@
+# Extra settings for your own computer, used when the "local" profile is on.
+# These passwords are for made-up data only. They match compose.yaml.
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/rentalproof
+    username: rentalproof
+    password: local-only
+
+# The app accepts connections from this computer only, not from others on your Wi-Fi.
+server:
+  address: 127.0.0.1
+
+# Password for the demo logins: acme, globex and agent.
+rentalproof:
+  demo-password: demo-only
