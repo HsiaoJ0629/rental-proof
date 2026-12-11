@@ -32,3 +32,6 @@ build/
 ### VS Code ###
 .vscode/
 /data/
+
+### Claude Code: temporary copies of the repo used by subagents ###
+/.claude/worktrees/
