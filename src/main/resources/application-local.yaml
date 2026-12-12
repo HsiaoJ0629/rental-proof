@@ -6,6 +6,10 @@ spring:
     username: rentalproof
     password: local-only
 
+  kafka:
+    # Matches compose.yaml.
+    bootstrap-servers: localhost:9092
+
 # The app accepts connections from this computer only, not from others on your Wi-Fi.
 server:
   address: 127.0.0.1

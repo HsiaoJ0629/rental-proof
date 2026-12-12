@@ -3,7 +3,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 #
-# It grows with each milestone. Now it checks startup, logins, roles, a real import, share codes and verifications.
+# It grows with each milestone. Now it checks startup, logins, roles, a real import, share codes and verifications through Kafka.
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -107,6 +107,16 @@ try {
     Test-Result 'verification says MEETS' 'MEETS' $answer.result
     Test-Result 'another agent cannot see the verification' 404 (Get-Status "/verifications/$id" 'agent2')
     Test-Result 'a share code works only once' 400 (curl.exe -s -o NUL -w '%{http_code}' -u agent:demo-only -X POST -H 'Content-Type: application/json' -d '@data/verify.json' http://127.0.0.1:8080/verifications)
+
+    # Kafka itself, not just the app's word for it. Nothing here uses Assert-LastCommand: the console
+    # consumer stops by timeout, which may print an ERROR or exit non-zero. That is expected.
+    $out = docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic verification-requests
+    Test-Result 'topic has 3 partitions' $true ([bool]($out | Select-String -SimpleMatch 'PartitionCount: 3'))
+    $out = docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic verification-requests --from-beginning --formatter-property print.key=true --timeout-ms 10000
+    $line = ($out | Select-String -SimpleMatch $id | Select-Object -First 1).Line
+    Test-Result 'the message is only the id' "$id`t$id" $line
+    $out = docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group rental-proof
+    Test-Result 'the app reads the topic as group rental-proof' $true ([bool]($out | Select-String -SimpleMatch 'verification-requests'))
 }
 finally {
     # Runs even when a check fails, so the app isn't left running in the background.

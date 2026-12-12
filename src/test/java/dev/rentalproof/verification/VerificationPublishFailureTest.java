@@ -1,0 +1,93 @@
+package dev.rentalproof.verification;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.when;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.kafka.KafkaException;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+import com.jayway.jsonpath.JsonPath;
+
+import dev.rentalproof.TestcontainersConfiguration;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("local")
+@Import(TestcontainersConfiguration.class)
+@ExtendWith(OutputCaptureExtension.class)
+class VerificationPublishFailureTest {
+
+	@Autowired
+	MockMvc mvc;
+
+	@Autowired
+	JdbcClient db;
+
+	@MockitoBean
+	KafkaTemplate<String, String> kafka;
+
+	@Value("${rentalproof.demo-password}")
+	String password;
+
+	@BeforeEach
+	@AfterEach
+	void cleanTables() {
+		for (String table : List.of("verification", "share_code", "payroll_record", "import_error", "import_job")) {
+			db.sql("delete from " + table).update();
+		}
+	}
+
+	@Test
+	void aFailedPublishGives503(CapturedOutput output) throws Exception {
+		when(kafka.send(anyString(), anyString(), anyString()))
+			.thenReturn(CompletableFuture.failedFuture(new KafkaException("test: broker down")));
+		MockHttpServletResponse created = mvc
+			.perform(post("/share-codes").with(httpBasic("acme", password))
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"employeeRef\":\"E1\"}"))
+			.andReturn()
+			.getResponse();
+		String code = JsonPath.read(created.getContentAsString(), "$.code");
+
+		assertThat(verify(code)).isEqualTo(503);
+
+		assertThat(db.sql("select status from verification").query(String.class).list()).containsExactly("PENDING");
+		assertThat(db.sql("select count(*) from share_code where used_at is null").query(Long.class).single()).isZero();
+		assertThat(verify(code)).isEqualTo(400);
+		assertThat(output.getAll()).doesNotContain(code);
+	}
+
+	private int verify(String code) throws Exception {
+		return mvc
+			.perform(post("/verifications").with(httpBasic("agent", password))
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"shareCode\":\"" + code + "\",\"minimumAnnualIncome\":1}"))
+			.andReturn()
+			.getResponse()
+			.getStatus();
+	}
+
+}

@@ -5,6 +5,14 @@ import java.security.NoSuchAlgorithmException;
 import java.time.LocalDate;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.KafkaException;
+import org.springframework.kafka.core.KafkaTemplate;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -15,6 +23,8 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 class VerificationService {
 
+	private static final Logger log = LoggerFactory.getLogger(VerificationService.class);
+
 	record Answer(UUID id, String status, String result, LocalDate asOfDate) {
 	}
 
@@ -24,7 +34,11 @@ class VerificationService {
 
 	private final TransactionTemplate transaction;
 
-	VerificationService(JdbcClient db, ShareCodeService codes, TransactionTemplate transaction) {
+	private final KafkaTemplate<String, String> kafka;
+
+	VerificationService(JdbcClient db, ShareCodeService codes, TransactionTemplate transaction,
+			KafkaTemplate<String, String> kafka) {
+		this.kafka = kafka;
 		this.db = db;
 		this.codes = codes;
 		this.transaction = transaction;
@@ -50,16 +64,32 @@ class VerificationService {
 				throw new IllegalStateException(e);
 			}
 		});
-		// After the commit, so the decision sees the committed row. Step 3 replaces only this call.
-		decide(id);
+		// Published after the commit. Inside the transaction the listener could look before the commit,
+		// find no row, skip the message, and the row would stay PENDING for ever.
+		// The message holds only the id: Kafka keeps messages on disk for days and anyone with access
+		// to the topic can read them. The listener reads the rest from PostgreSQL.
+		// The key is the id, so all messages about one verification go to the same partition.
+		// shortcut: the row is committed before the message is sent, so if sending fails the code is used up and the row stays PENDING for ever (the "dual write" problem). Upgrade to a transactional outbox when a lost request matters.
+		try {
+			kafka.send(VerificationTopic.NAME, id.toString(), id.toString()).get(10, TimeUnit.SECONDS);
+		}
+		catch (ExecutionException | TimeoutException | KafkaException e) {
+			log.warn("Could not queue verification {}", id);
+			throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Could not queue the verification");
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Could not queue the verification");
+		}
 		return id;
 	}
 
-	void decide(UUID id) {
+	/** Returns how many rows changed: 0 means unknown or already decided. */
+	int decide(UUID id) {
 		// The status = 'PENDING' guard makes this safe to run twice: the second run changes nothing.
 		// The existing unique index (employer_id, employee_ref, as_of_date) makes the lookup fast.
 		// The income stays in SQL; it is never read into Java.
-		db.sql("""
+		return db.sql("""
 				update verification v set status = 'DONE', decided_at = now(),
 				  result = case when p.annual_income is null then 'NO_DATA'
 				                when p.annual_income >= v.minimum_annual_income then 'MEETS'
