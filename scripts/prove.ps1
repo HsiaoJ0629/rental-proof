@@ -3,7 +3,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 #
-# It grows with each milestone. Now it checks startup, logins, roles and a real import.
+# It grows with each milestone. Now it checks startup, logins, roles, a real import and share codes.
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -62,8 +62,8 @@ try {
     Test-Result 'unknown import gives 404, not 403' 404 (Get-Status "/imports/$([guid]::NewGuid())" 'acme')
 
     $tables = docker compose exec -T postgres psql -U rentalproof -d rentalproof -tAc `
-        "select count(*) from pg_tables where tablename in ('employer','app_user','import_job','payroll_record','import_error')"
-    Test-Result 'all five tables exist' 5 $tables
+        "select count(*) from pg_tables where tablename in ('employer','app_user','import_job','payroll_record','import_error','share_code')"
+    Test-Result 'all six tables exist' 6 $tables
 
     docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list | Out-Null
     Test-Result 'Kafka answers' 0 $LASTEXITCODE
@@ -84,6 +84,11 @@ try {
     # every one must be accounted for.
     Test-Result 'every other row is accounted for' 9920 ($progress.rowsImported + $progress.rowsDuplicate)
     Test-Result 'another employer cannot see the import' 404 (Get-Status "/imports/$($import.id)" 'globex')
+
+    Set-Content -Encoding ascii data/share-code.json '{"employeeRef":"E1"}'
+    $shareCode = { param($user) curl.exe -s -o NUL -w '%{http_code}' -u "${user}:demo-only" -X POST -H 'Content-Type: application/json' -d '@data/share-code.json' http://127.0.0.1:8080/share-codes }
+    Test-Result 'employer can create a share code' 201 (& $shareCode 'acme')
+    Test-Result 'agent cannot create a share code' 403 (& $shareCode 'agent')
 }
 finally {
     # Runs even when a check fails, so the app isn't left running in the background.
