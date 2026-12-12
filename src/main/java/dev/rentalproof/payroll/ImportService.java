@@ -6,16 +6,23 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.batch.core.BatchStatus;
 import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.JobExecution;
 import org.springframework.batch.core.job.parameters.JobParameters;
 import org.springframework.batch.core.job.parameters.JobParametersBuilder;
 import org.springframework.batch.core.launch.JobOperator;
+import org.springframework.batch.core.launch.JobRestartException;
+import org.springframework.batch.core.repository.JobRepository;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.core.task.AsyncTaskExecutor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -24,8 +31,8 @@ import org.springframework.web.multipart.MultipartFile;
 /**
  * Accepts an uploaded file, starts the import in the background and reports its progress.
  *
- * shortcut: the waiting list lives in memory, so if the app stops, waiting and running imports stay
- * unfinished. Milestone 4 makes them continue after a restart.
+ * shortcut: PENDING imports that never started are not recovered yet (Step 2); only imports Batch
+ * already began and marked FAILED or STOPPED continue after a restart.
  */
 @Service
 class ImportService {
@@ -46,15 +53,21 @@ class ImportService {
 
 	private final JobOperator jobOperator;
 
+	private final JobRepository jobRepository;
+
 	private final Job payrollImport;
 
 	private final AsyncTaskExecutor background;
 
-	ImportService(JdbcClient db, UploadFolder uploads, JobOperator jobOperator, Job payrollImport,
-			AsyncTaskExecutor applicationTaskExecutor) {
+	// Set when this bean is created, which is before the web server takes any request.
+	private final Instant startedAt = Instant.now();
+
+	ImportService(JdbcClient db, UploadFolder uploads, JobOperator jobOperator, JobRepository jobRepository,
+			Job payrollImport, AsyncTaskExecutor applicationTaskExecutor) {
 		this.db = db;
 		this.uploads = uploads;
 		this.jobOperator = jobOperator;
+		this.jobRepository = jobRepository;
 		this.payrollImport = payrollImport;
 		this.background = applicationTaskExecutor;
 	}
@@ -96,19 +109,90 @@ class ImportService {
 	}
 
 	private void runImport(UUID id, long employerId) {
-		// The parameters identify this run. Batch uses them to recognise the same import if it's
-		// started again, and continues it instead of starting over.
-		JobParameters parameters = new JobParametersBuilder().addString("importId", id.toString())
-			.addLong("employerId", employerId)
-			.toJobParameters();
 		try {
-			jobOperator.start(payrollImport, parameters);
+			jobOperator.start(payrollImport, parametersFor(id, employerId));
 		}
 		catch (Exception ex) {
 			// Nobody is waiting for this thread, so an error here would disappear if we didn't log it.
 			log.error("Import {} could not start", id, ex);
 			db.sql("update import_job set status = 'FAILED', finished_at = now() where id = ?").param(id).update();
 			uploads.delete(id);
+		}
+	}
+
+	/**
+	 * The parameters identify this run. Batch uses them to recognise the same import if it's started
+	 * again, and continues it instead of starting over.
+	 */
+	private JobParameters parametersFor(UUID id, long employerId) {
+		return new JobParametersBuilder().addString("importId", id.toString())
+			.addLong("employerId", employerId)
+			.toJobParameters();
+	}
+
+	/**
+	 * Runs once the app is ready. The web server already takes uploads before this event fires, so only
+	 * imports created before this bean existed are considered; without that, recovery would restart a
+	 * live import. The cut-off uses this computer's clock against PostgreSQL's now(), which is fine
+	 * while both run on one machine.
+	 */
+	@EventListener(ApplicationReadyEvent.class)
+	void resumeAtStartup() {
+		resumeUnfinished(startedAt);
+	}
+
+	/**
+	 * Continues imports that were cut off. A restart is the same Batch JobInstance with a new
+	 * JobExecution. The reader's position is saved in the step execution context in the same
+	 * transaction as each chunk, so the restart carries on after the last committed chunk. Rows in a
+	 * chunk that was not committed are read again, which is safe because inserts use ON CONFLICT DO
+	 * NOTHING.
+	 *
+	 * shortcut: only one app instance may run recovery; a second server would restart imports that are
+	 * still running on the first. Upgrade by recording which instance owns an import.
+	 */
+	void resumeUnfinished(Instant createdBefore) {
+		record Unfinished(UUID id, long employerId) {
+		}
+		var unfinished = db.sql("""
+				select id, employer_id from import_job
+				where status in ('PENDING', 'RUNNING') and created_at < ?
+				""").param(java.sql.Timestamp.from(createdBefore)).query(Unfinished.class).list();
+		for (Unfinished item : unfinished) {
+			try {
+				if (!Files.exists(uploads.fileFor(item.id()))) {
+					log.warn("Import {} is unfinished and its file is gone, marking it FAILED", item.id());
+					db.sql("update import_job set status = 'FAILED', finished_at = now() where id = ?")
+						.param(item.id())
+						.update();
+					continue;
+				}
+				JobExecution last = jobRepository.getLastJobExecution("payrollImport",
+						parametersFor(item.id(), item.employerId()));
+				if (last == null) {
+					log.info("Import {} has not started in Batch, leaving it", item.id());
+				}
+				else if (last.getStatus() == BatchStatus.FAILED || last.getStatus() == BatchStatus.STOPPED) {
+					log.info("Continuing import {}", item.id());
+					background.execute(() -> restart(item.id(), last));
+				}
+				else {
+					log.info("Import {} is {} in Batch, leaving it", item.id(), last.getStatus());
+				}
+			}
+			catch (RuntimeException ex) {
+				// One bad import must not stop the others from continuing.
+				log.error("Import {} could not be continued", item.id(), ex);
+			}
+		}
+	}
+
+	private void restart(UUID id, JobExecution last) {
+		try {
+			jobOperator.restart(last);
+		}
+		catch (JobRestartException | RuntimeException ex) {
+			log.error("Import {} could not be restarted", id, ex);
 		}
 	}
 

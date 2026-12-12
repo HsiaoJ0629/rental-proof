@@ -15,6 +15,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -73,6 +75,9 @@ class PayrollImportTest {
 
 	@Autowired
 	ImportStatusListener listener;
+
+	@Autowired
+	ImportService service;
 
 	@Value("${rentalproof.demo-password}")
 	String password;
@@ -264,6 +269,91 @@ class PayrollImportTest {
 			.isEqualTo("Jos\u00e9 Silva");
 	}
 
+	@Test
+	void anInterruptedImportContinuesFromItsLastSavedChunk() throws Exception {
+		String executions = """
+				select e.status from batch_job_execution e
+				join batch_job_execution_params p on p.job_execution_id = e.job_execution_id
+				where p.parameter_name = 'importId' and p.parameter_value = ?
+				""";
+		String job = null;
+		try {
+			// Batch saves FAILED before our listener runs, and our listener would then mark the import
+			// FAILED too. This rule makes that update fail, so the import stays RUNNING like after a crash.
+			job = withRule("import_job", "status <> 'FAILED'", () -> {
+				// Row 3,500 fails, so chunks of 1,000 are saved up to row 3,000.
+				String id = withRule("payroll_record", "employee_ref <> 'E0003500'", () -> {
+					String started = startUpload("acme", generate(5000, 0));
+					await().atMost(Duration.ofSeconds(30))
+						.until(() -> db.sql(executions).param(started).query(String.class).list().contains("FAILED"));
+					return started;
+				});
+				UUID uuid = UUID.fromString(id);
+				assertThat(db.sql("select rows_read from import_job where id = ?").param(uuid).query(Long.class).single())
+					.isEqualTo(3000);
+				assertThat(db.sql("select status from import_job where id = ?").param(uuid).query(String.class).single())
+					.isEqualTo("RUNNING");
+				assertThat(uploadDir.resolve(id + ".csv")).exists();
+
+				service.resumeUnfinished(Instant.now());
+
+				await().atMost(Duration.ofSeconds(30))
+					.until(() -> db.sql("select finished_at is not null from import_job where id = ?")
+						.param(uuid)
+						.query(Boolean.class)
+						.single());
+				return id;
+			});
+
+			assertProgress(job, "COMPLETED", 5000, 5000, 0, 0);
+			waitUntilFileIsGone(job);
+			// One instance, two executions: the restart did not start a new import.
+			assertThat(db.sql(executions).param(job).query(String.class).list()).hasSize(2);
+		}
+		finally {
+			if (job != null) {
+				Files.deleteIfExists(uploadDir.resolve(job + ".csv"));
+			}
+		}
+	}
+
+	@Test
+	void anUnfinishedImportWithoutItsFileIsMarkedFailed(CapturedOutput output) {
+		UUID job = insertRunningImport();
+
+		service.resumeUnfinished(Instant.now());
+
+		assertThat(db.sql("select status || ' ' || (finished_at is not null) from import_job where id = ?")
+			.param(job)
+			.query(String.class)
+			.single()).isEqualTo("FAILED true");
+		assertThat(output).contains(job.toString());
+	}
+
+	@Test
+	void importsCreatedAfterTheCutOffAreLeftAlone() {
+		UUID job = insertRunningImport();
+		Instant createdAt = db.sql("select created_at from import_job where id = ?")
+			.param(job)
+			.query(OffsetDateTime.class)
+			.single()
+			.toInstant();
+
+		service.resumeUnfinished(createdAt.minus(Duration.ofMinutes(1)));
+
+		assertThat(db.sql("select status || ' ' || (finished_at is null) from import_job where id = ?")
+			.param(job)
+			.query(String.class)
+			.single()).isEqualTo("RUNNING true");
+	}
+
+	private UUID insertRunningImport() {
+		return db.sql("""
+				insert into import_job (employer_id, file_name, status)
+				select min(id), 'a.csv', 'RUNNING' from employer returning id
+				""").query(UUID.class).single();
+	}
+
 	private byte[] generate(int rows, int badEvery) throws Exception {
 		Path file = folder.resolve("payroll.csv");
 		PayrollFileGenerator.generate(file, rows, badEvery);
@@ -300,14 +390,18 @@ class PayrollImportTest {
 		return new MockMultipartFile("file", "../../payroll.csv", "text/csv", content);
 	}
 
-	private String uploadAndWait(String user, byte[] content) throws Exception {
+	private String startUpload(String user, byte[] content) throws Exception {
 		String response = mvc.perform(multipart("/imports").file(upload(content)).with(httpBasic(user, password)))
 			.andExpect(status().isAccepted())
 			.andExpect(header().string("Location", startsWith("/imports/")))
 			.andReturn()
 			.getResponse()
 			.getContentAsString();
-		String job = JsonPath.read(response, "$.id");
+		return JsonPath.read(response, "$.id");
+	}
+
+	private String uploadAndWait(String user, byte[] content) throws Exception {
+		String job = startUpload(user, content);
 		// The import runs in the background, so keep checking until it's done. A fixed sleep would be
 		// either too short on a slow computer or a waste of time on a fast one.
 		await().atMost(Duration.ofSeconds(30))
