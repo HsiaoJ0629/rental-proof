@@ -2,6 +2,7 @@ package dev.rentalproof.login;
 
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -52,6 +53,12 @@ class SecurityRulesTest {
 	void onlyEmployersReachImports() throws Exception {
 		mvc.perform(get("/imports").with(httpBasic("employer", "pw"))).andExpect(status().isNotFound());
 		mvc.perform(get("/imports").with(httpBasic("agent", "pw"))).andExpect(status().isForbidden());
+	}
+
+	@Test
+	void onlyEmployersReachShareCodes() throws Exception {
+		mvc.perform(post("/share-codes").with(httpBasic("employer", "pw"))).andExpect(status().isNotFound());
+		mvc.perform(post("/share-codes").with(httpBasic("agent", "pw"))).andExpect(status().isForbidden());
 	}
 
 	@Test

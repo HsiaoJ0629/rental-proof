@@ -28,6 +28,7 @@ class SecurityConfig {
 				.requestMatchers("/actuator/health").permitAll()
 				.requestMatchers("/me").authenticated()
 				.requestMatchers("/imports/**").hasRole(Role.EMPLOYER.name())
+				.requestMatchers("/share-codes/**").hasRole(Role.EMPLOYER.name())
 				.requestMatchers("/verifications/**").hasRole(Role.AGENT.name())
 				// Block anything not listed above. If someone adds a URL and forgets its rule, it
 				// stays closed instead of being open to everyone.

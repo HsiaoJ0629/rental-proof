@@ -36,12 +36,33 @@ spring:
       # being created twice.
       isolation-level-for-create: read_committed
 
+  kafka:
+    consumer:
+      group-id: rental-proof
+      # A new group has no saved position. The default, latest, would skip every message sent before
+      # the listener joined.
+      auto-offset-reset: earliest
+    producer:
+      properties:
+        # Without this, send() can block an HTTP request for 60 s while the broker is down.
+        max.block.ms: 5000
+        # Delivery must give up before the 10 s wait in VerificationService does. Otherwise a send
+        # that already got a 503 could still go through later and decide a row we said was not queued.
+        # Kafka needs delivery.timeout.ms >= linger.ms + request.timeout.ms.
+        delivery.timeout.ms: 8000
+        request.timeout.ms: 5000
+
   task:
     execution:
       pool:
         # How many imports run at once. Others wait their turn. Each one needs a database connection,
         # so a high number could leave none for normal requests.
         core-size: 2
+
+logging:
+  level:
+    # The Kafka client prints its whole config at INFO, burying real messages.
+    org.apache.kafka: warn
 
 rentalproof:
   upload-dir: data/uploads

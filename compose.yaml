@@ -27,8 +27,8 @@ services:
       timeout: 3s
       retries: 20
 
-  # Kafka keeps messages in an ordered log that consumers read at their own speed. The app doesn't use
-  # it until Milestone 3. It's here now so we know the setup works.
+  # Kafka keeps messages in an ordered log that consumers read at their own speed. The app uses it for
+  # the verification-requests topic: a new verification is queued there and decided from there.
   #
   # This is one Kafka server, called a "broker". Real systems run at least three and copy each message
   # between them, so losing one machine loses no data. One broker can't offer that.

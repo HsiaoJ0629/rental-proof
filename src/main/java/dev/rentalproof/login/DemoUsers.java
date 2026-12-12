@@ -34,6 +34,7 @@ class DemoUsers implements ApplicationRunner {
 		addEmployer("acme", "Acme Pty Ltd");
 		addEmployer("globex", "Globex Pty Ltd");
 		addUser("agent", Role.AGENT, null);
+		addUser("agent2", Role.AGENT, null);
 	}
 
 	private void addEmployer(String username, String company) {

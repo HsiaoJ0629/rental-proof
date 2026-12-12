@@ -3,7 +3,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 #
-# It grows with each milestone. Now it checks startup, logins, roles and a real import.
+# It grows with each milestone. Now it checks startup, logins, roles, a real import, share codes and verifications through Kafka.
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -62,8 +62,8 @@ try {
     Test-Result 'unknown import gives 404, not 403' 404 (Get-Status "/imports/$([guid]::NewGuid())" 'acme')
 
     $tables = docker compose exec -T postgres psql -U rentalproof -d rentalproof -tAc `
-        "select count(*) from pg_tables where tablename in ('employer','app_user','import_job','payroll_record','import_error')"
-    Test-Result 'all five tables exist' 5 $tables
+        "select count(*) from pg_tables where tablename in ('employer','app_user','import_job','payroll_record','import_error','share_code','verification')"
+    Test-Result 'all seven tables exist' 7 $tables
 
     docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list | Out-Null
     Test-Result 'Kafka answers' 0 $LASTEXITCODE
@@ -84,6 +84,39 @@ try {
     # every one must be accounted for.
     Test-Result 'every other row is accounted for' 9920 ($progress.rowsImported + $progress.rowsDuplicate)
     Test-Result 'another employer cannot see the import' 404 (Get-Status "/imports/$($import.id)" 'globex')
+
+    Set-Content -Encoding ascii data/share-code.json '{"employeeRef":"E1"}'
+    $shareCode = { param($user) curl.exe -s -o NUL -w '%{http_code}' -u "${user}:demo-only" -X POST -H 'Content-Type: application/json' -d '@data/share-code.json' http://127.0.0.1:8080/share-codes }
+    Test-Result 'employer can create a share code' 201 (& $shareCode 'acme')
+    Test-Result 'agent cannot create a share code' 403 (& $shareCode 'agent')
+
+    # Generated row E0000001 is always a good row, so a code for it always has data to find.
+    Set-Content -Encoding ascii data/share-code-e1.json '{"employeeRef":"E0000001"}'
+    curl.exe -s -o data/share-code-e1-response.json -u acme:demo-only -X POST -H 'Content-Type: application/json' -d '@data/share-code-e1.json' http://127.0.0.1:8080/share-codes
+    $code = (Get-Content data/share-code-e1-response.json -Raw | ConvertFrom-Json).code
+    Set-Content -Encoding ascii data/verify.json ('{"shareCode":"' + $code + '","minimumAnnualIncome":0}')
+    # POST once and keep the body: a second POST would use up the code.
+    $status = curl.exe -s -o data/verification.json -w '%{http_code}' -u agent:demo-only -X POST -H 'Content-Type: application/json' -d '@data/verify.json' http://127.0.0.1:8080/verifications
+    Test-Result 'agent can request a verification' 202 $status
+    $id = (Get-Content data/verification.json -Raw | ConvertFrom-Json).id
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 300
+        $answer = curl.exe -s -u agent:demo-only "http://127.0.0.1:8080/verifications/$id" | ConvertFrom-Json
+    } until ($answer.status -eq 'DONE' -or (Get-Date) -gt $deadline)
+    Test-Result 'verification says MEETS' 'MEETS' $answer.result
+    Test-Result 'another agent cannot see the verification' 404 (Get-Status "/verifications/$id" 'agent2')
+    Test-Result 'a share code works only once' 400 (curl.exe -s -o NUL -w '%{http_code}' -u agent:demo-only -X POST -H 'Content-Type: application/json' -d '@data/verify.json' http://127.0.0.1:8080/verifications)
+
+    # Kafka itself, not just the app's word for it. Nothing here uses Assert-LastCommand: the console
+    # consumer stops by timeout, which may print an ERROR or exit non-zero. That is expected.
+    $out = docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic verification-requests
+    Test-Result 'topic has 3 partitions' $true ([bool]($out | Select-String -SimpleMatch 'PartitionCount: 3'))
+    $out = docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic verification-requests --from-beginning --formatter-property print.key=true --timeout-ms 10000
+    $line = ($out | Select-String -SimpleMatch $id | Select-Object -First 1).Line
+    Test-Result 'the message is only the id' "$id`t$id" $line
+    $out = docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group rental-proof
+    Test-Result 'the app reads the topic as group rental-proof' $true ([bool]($out | Select-String -SimpleMatch 'verification-requests'))
 }
 finally {
     # Runs even when a check fails, so the app isn't left running in the background.
