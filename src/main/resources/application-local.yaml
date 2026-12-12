@@ -10,6 +10,6 @@ spring:
 server:
   address: 127.0.0.1
 
-# Password for the demo logins: acme, globex and agent.
+# Password for the demo logins: acme, globex, agent and agent2.
 rentalproof:
   demo-password: demo-only
