@@ -135,6 +135,17 @@ class VerificationKafkaTest {
 	}
 
 	@Test
+	void theProducerGivesUpBeforeTheRelayStopsWaiting() {
+		var config = kafka.getProducerFactory().getConfigurationProperties();
+		// containsKey first: a missing setting must fail clearly, not with a NullPointerException.
+		assertThat(config).containsKey("delivery.timeout.ms").containsKey("max.block.ms");
+		// If the producer could keep trying longer than the relay waits, a send the relay gave up on
+		// could still be delivered later and then be sent again.
+		assertThat(Long.parseLong(config.get("delivery.timeout.ms").toString()))
+			.isLessThan(OutboxRelay.SEND_WAIT.toMillis());
+	}
+
+	@Test
 	void theMessageIsJustTheId() throws Exception {
 		String id = JsonPath.read(request("75000").getContentAsString(), "$.id");
 
