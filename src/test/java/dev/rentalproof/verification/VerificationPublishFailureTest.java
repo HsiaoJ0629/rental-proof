@@ -1,13 +1,16 @@
 package dev.rentalproof.verification;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -22,7 +25,6 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.kafka.KafkaException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.ActiveProfiles;
@@ -61,9 +63,12 @@ class VerificationPublishFailureTest {
 	}
 
 	@Test
-	void aFailedPublishGives503(CapturedOutput output) throws Exception {
-		when(kafka.send(anyString(), anyString(), anyString()))
-			.thenReturn(CompletableFuture.failedFuture(new KafkaException("test: broker down")));
+	void aRequestIsKeptWhileKafkaIsDown(CapturedOutput output) throws Exception {
+		// Stubbed once, before the POST: re-stubbing while the relay thread calls the mock is not thread-safe.
+		AtomicBoolean up = new AtomicBoolean(false);
+		when(kafka.send(anyString(), anyString(), anyString())).thenAnswer(i -> up.get()
+				? CompletableFuture.completedFuture(null)
+				: CompletableFuture.failedFuture(new org.springframework.kafka.KafkaException("test: broker down")));
 		MockHttpServletResponse created = mvc
 			.perform(post("/share-codes").with(httpBasic("acme", password))
 				.contentType(MediaType.APPLICATION_JSON)
@@ -72,12 +77,20 @@ class VerificationPublishFailureTest {
 			.getResponse();
 		String code = JsonPath.read(created.getContentAsString(), "$.code");
 
-		assertThat(verify(code)).isEqualTo(503);
+		assertThat(verify(code)).isEqualTo(202);
 
 		assertThat(db.sql("select status from verification").query(String.class).list()).containsExactly("PENDING");
+		await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(5)).until(() -> outboxCount() == 1);
 		assertThat(db.sql("select count(*) from share_code where used_at is null").query(Long.class).single()).isZero();
 		assertThat(verify(code)).isEqualTo(400);
-		assertThat(output.getAll()).doesNotContain(code);
+		assertThat(output.getAll()).contains("will retry").doesNotContain(" ERROR ").doesNotContain(code);
+
+		up.set(true);
+		await().atMost(Duration.ofSeconds(5)).until(() -> outboxCount() == 0);
+	}
+
+	private long outboxCount() {
+		return db.sql("select count(*) from verification_outbox").query(Long.class).single();
 	}
 
 	private int verify(String code) throws Exception {

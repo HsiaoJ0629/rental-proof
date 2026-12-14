@@ -116,12 +116,22 @@ class VerificationKafkaTest {
 	}
 
 	@Test
-	void theProducerGivesUpBeforeTheHttpWaitDoes() {
-		var config = kafka.getProducerFactory().getConfigurationProperties();
-		long delivery = Long.parseLong(config.get("delivery.timeout.ms").toString());
-		long request = Long.parseLong(config.get("request.timeout.ms").toString());
-		long linger = Long.parseLong(config.getOrDefault("linger.ms", "0").toString());
-		assertThat(delivery).isLessThan(10_000).isGreaterThanOrEqualTo(linger + request);
+	void aVerificationCommittedButNeverSentIsStillDecided() throws Exception {
+		seedPayroll();
+		code("E1");
+		long sc = db.sql("select id from share_code").query(Long.class).single();
+		// Simulates a commit followed by a crash before any send: the row and its outbox row exist, no message.
+		UUID id = db.sql("""
+				insert into verification (share_code_id, agent_username, minimum_annual_income)
+				values (?, 'agent', 75000) returning id
+				""").param(sc).query(UUID.class).single();
+		db.sql("insert into verification_outbox (verification_id) values (?)").param(id).update();
+
+		await().atMost(Duration.ofSeconds(10))
+			.until(() -> "DONE".equals(JsonPath.read(answerOf(id.toString()).getContentAsString(), "$.status")));
+		assertThat(JsonPath.<String>read(answerOf(id.toString()).getContentAsString(), "$.result")).isEqualTo("MEETS");
+		await().atMost(Duration.ofSeconds(10))
+			.until(() -> db.sql("select count(*) from verification_outbox").query(Long.class).single() == 0);
 	}
 
 	@Test
