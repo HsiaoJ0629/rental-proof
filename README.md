@@ -47,6 +47,8 @@ and what found it. Some highlights:
 
   `milestone-breaker` found all five, and each got its own test before the fix.
 - In Milestone 3, the critic stopped eight problems. Most were found by reviewing the plan, before any code existed.
+- In Milestone 4, ten mistakes are recorded, most found by the critic. One plan would have waited for imports after the database
+  pool had already closed. The critic found it by closing the real app and reading its log.
 
 ## Run it
 
@@ -64,8 +66,7 @@ powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 ```
 
 Each milestone has a walkthrough with requests to try and exercises that break the code on purpose:
-[1 Skeleton](docs/milestone-1.md) · [2 Import](docs/milestone-2.md) · [3 Verification](docs/milestone-3.md).
-Milestone 4 (crash recovery) is in progress.
+[1 Skeleton](docs/milestone-1.md) · [2 Import](docs/milestone-2.md) · [3 Verification](docs/milestone-3.md) · [4 Crash recovery](docs/milestone-4.md).
 
 ## Known limits
 
