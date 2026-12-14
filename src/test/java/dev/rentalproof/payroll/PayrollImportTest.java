@@ -29,6 +29,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.batch.core.BatchStatus;
 import org.springframework.batch.core.job.JobExecution;
 import org.springframework.batch.core.job.JobInstance;
@@ -295,7 +296,7 @@ class PayrollImportTest {
 					.isEqualTo("RUNNING");
 				assertThat(uploadDir.resolve(id + ".csv")).exists();
 
-				service.resumeUnfinished(Instant.now());
+				service.resumeUnfinished(dbNow());
 
 				await().atMost(Duration.ofSeconds(30))
 					.until(() -> db.sql("select finished_at is not null from import_job where id = ?")
@@ -321,7 +322,7 @@ class PayrollImportTest {
 	void anUnfinishedImportWithoutItsFileIsMarkedFailed(CapturedOutput output) {
 		UUID job = insertRunningImport();
 
-		service.resumeUnfinished(Instant.now());
+		service.resumeUnfinished(dbNow());
 
 		assertThat(db.sql("select status || ' ' || (finished_at is not null) from import_job where id = ?")
 			.param(job)
@@ -345,6 +346,169 @@ class PayrollImportTest {
 			.param(job)
 			.query(String.class)
 			.single()).isEqualTo("RUNNING true");
+	}
+
+	private static final String EXECUTIONS = """
+			select e.status from batch_job_execution e
+			join batch_job_execution_params p on p.job_execution_id = e.job_execution_id
+			where p.parameter_name = 'importId' and p.parameter_value = ?
+			""";
+
+	@ParameterizedTest
+	@ValueSource(strings = { "STARTING", "STARTED", "STOPPING" })
+	void aKilledImportContinuesFromItsLastSavedChunk(String leftBehind, CapturedOutput output) throws Exception {
+		String job = null;
+		try {
+			// Same interrupted state as the test above: rows saved up to 3,000, import_job still RUNNING.
+			job = withRule("import_job", "status <> 'FAILED'", () -> {
+				String id = withRule("payroll_record", "employee_ref <> 'E0003500'", () -> {
+					String started = startUpload("acme", generate(5000, 0));
+					// Batch logs this line after the listener ran, so nothing is still writing once it appears.
+					await().atMost(Duration.ofSeconds(30))
+						.until(() -> output.getAll()
+							.lines()
+							.anyMatch(line -> line.contains(started) && line.contains("status: [FAILED]")));
+					return started;
+				});
+				return id;
+			});
+			UUID uuid = UUID.fromString(job);
+			assertThat(db.sql("select rows_read from import_job where id = ?").param(uuid).query(Long.class).single())
+				.isEqualTo(3000);
+			assertThat(db.sql("select status from import_job where id = ?").param(uuid).query(String.class).single())
+				.isEqualTo("RUNNING");
+			assertThat(uploadDir.resolve(job + ".csv")).exists();
+
+			// This is exactly the state a hard kill leaves: the execution never got to write its end.
+			for (String table : List.of("batch_job_execution", "batch_step_execution")) {
+				db.sql("update " + table + " set status = ?, exit_code = 'UNKNOWN', end_time = null where job_execution_id in "
+						+ "(select p.job_execution_id from batch_job_execution_params p "
+						+ "where p.parameter_name = 'importId' and p.parameter_value = ?)")
+					.params(leftBehind, job)
+					.update();
+			}
+
+			service.resumeUnfinished(dbNow());
+			awaitFinished(uuid);
+
+			assertProgress(job, "COMPLETED", 5000, 5000, 0, 0);
+			waitUntilFileIsGone(job);
+			assertThat(db.sql(EXECUTIONS).param(job).query(String.class).list()).hasSize(2);
+		}
+		finally {
+			if (job != null) {
+				awaitFinished(UUID.fromString(job));
+				Files.deleteIfExists(uploadDir.resolve(job + ".csv"));
+			}
+		}
+	}
+
+	@Test
+	void anImportThatNeverStartedIsStarted() throws Exception {
+		UUID job = db.sql("""
+				insert into import_job (employer_id, file_name)
+				select id, 'queued.csv' from employer where name = 'Acme Pty Ltd' returning id
+				""").query(UUID.class).single();
+		Path file = Files.createDirectories(uploadDir).resolve(job + ".csv");
+		try {
+			Files.write(file, generate(2000, 0));
+
+			service.resumeUnfinished(dbNow());
+			awaitFinished(job);
+
+			assertProgress(job.toString(), "COMPLETED", 2000, 2000, 0, 0);
+			waitUntilFileIsGone(job.toString());
+			assertThat(db.sql(EXECUTIONS).param(job.toString()).query(String.class).list()).hasSize(1);
+		}
+		finally {
+			awaitFinished(job);
+			Files.deleteIfExists(file);
+		}
+	}
+
+	@Test
+	void anImportWhoseResultWasNotSavedIsFinished() throws Exception {
+		byte[] bytes = generate(10, 0);
+		String job = uploadAndWait("acme", bytes);
+		Path file = uploadDir.resolve(job + ".csv");
+		try {
+			loseTheResult(job, bytes);
+
+			service.resumeUnfinished(dbNow());
+
+			assertProgress(job, "COMPLETED", 10, 10, 0, 0);
+			assertThat(db.sql("select finished_at is not null from import_job where id = ?")
+				.param(UUID.fromString(job))
+				.query(Boolean.class)
+				.single()).isTrue();
+			waitUntilFileIsGone(job);
+			// Not run again.
+			assertThat(db.sql(EXECUTIONS).param(job).query(String.class).list()).hasSize(1);
+		}
+		finally {
+			Files.deleteIfExists(file);
+		}
+	}
+
+	@Test
+	void oneImportThatCannotBeFinishedDoesNotStopTheOthers(CapturedOutput output) throws Exception {
+		byte[] bytes = generate(10, 0);
+		String a = uploadAndWait("acme", bytes);
+		String b = uploadAndWait("acme", bytes);
+		Path fileA = uploadDir.resolve(a + ".csv");
+		try {
+			loseTheResult(a, bytes);
+			loseTheResult(b, bytes);
+			// A is handled first, so a failure on A would stop B if the loop didn't carry on.
+			db.sql("update import_job set created_at = created_at - interval '1 minute' where id = ?")
+				.param(UUID.fromString(a))
+				.update();
+
+			withRule("import_job", "id <> '" + a + "' or status <> 'COMPLETED'", () -> {
+				service.resumeUnfinished(dbNow());
+				return null;
+			});
+
+			// A is handled first (order by created_at): its failure is logged before B is finished.
+			String log = output.getAll();
+			int failedA = log.indexOf("Import " + a + " could not be continued");
+			int savedB = log.indexOf("Import " + b + " completed in Batch but its result was not saved, saving it");
+			assertThat(failedA).isNotNegative();
+			assertThat(savedB).isGreaterThan(failedA);
+			// A saved the same ten employees first, so for B they are duplicates.
+			assertProgress(b, "COMPLETED", 10, 0, 0, 10);
+			waitUntilFileIsGone(b);
+			assertThat(db.sql("select status || ' ' || (finished_at is null) from import_job where id = ?")
+				.param(UUID.fromString(a))
+				.query(String.class)
+				.single()).isEqualTo("RUNNING true");
+			assertThat(fileA).exists();
+		}
+		finally {
+			Files.deleteIfExists(fileA);
+		}
+	}
+
+	/** Batch committed COMPLETED, then the app died before our own update: import_job and the file are back. */
+	private void loseTheResult(String job, byte[] bytes) throws Exception {
+		waitUntilFileIsGone(job);
+		db.sql("update import_job set status = 'RUNNING', finished_at = null, rows_imported = null where id = ?")
+			.param(UUID.fromString(job))
+			.update();
+		Files.write(uploadDir.resolve(job + ".csv"), bytes);
+	}
+
+	/** PostgreSQL's own clock: created_at comes from it, and it can differ from this computer's. */
+	private Instant dbNow() {
+		return db.sql("select clock_timestamp()").query(OffsetDateTime.class).single().toInstant();
+	}
+
+	private void awaitFinished(UUID job) {
+		await().atMost(Duration.ofSeconds(30))
+			.until(() -> db.sql("select finished_at is not null from import_job where id = ?")
+				.param(job)
+				.query(Boolean.class)
+				.single());
 	}
 
 	private UUID insertRunningImport() {

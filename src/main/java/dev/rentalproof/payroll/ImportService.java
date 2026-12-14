@@ -31,8 +31,9 @@ import org.springframework.web.multipart.MultipartFile;
 /**
  * Accepts an uploaded file, starts the import in the background and reports its progress.
  *
- * shortcut: PENDING imports that never started are not recovered yet (Step 2); only imports Batch
- * already began and marked FAILED or STOPPED continue after a restart.
+ * After a stop or crash, imports that were cut off finish the next time the app starts: ones Batch
+ * marked FAILED or STOPPED, ones it still shows as running, ones that never started, and ones whose
+ * result was never saved.
  */
 @Service
 class ImportService {
@@ -59,11 +60,17 @@ class ImportService {
 
 	private final AsyncTaskExecutor background;
 
+	private final ImportStatusListener listener;
+
 	// Set when this bean is created, which is before the web server takes any request.
-	private final Instant startedAt = Instant.now();
+	private final Instant startedAt;
 
 	ImportService(JdbcClient db, UploadFolder uploads, JobOperator jobOperator, JobRepository jobRepository,
-			Job payrollImport, AsyncTaskExecutor applicationTaskExecutor) {
+			Job payrollImport, AsyncTaskExecutor applicationTaskExecutor, ImportStatusListener listener) {
+		this.listener = listener;
+		// Read from PostgreSQL, because created_at comes from its clock. Docker's VM clock can drift from
+		// this computer's, and a cut-off on the wrong clock would hide the import that was just killed.
+		this.startedAt = db.sql("select now()").query(OffsetDateTime.class).single().toInstant();
 		this.db = db;
 		this.uploads = uploads;
 		this.jobOperator = jobOperator;
@@ -133,8 +140,7 @@ class ImportService {
 	/**
 	 * Runs once the app is ready. The web server already takes uploads before this event fires, so only
 	 * imports created before this bean existed are considered; without that, recovery would restart a
-	 * live import. The cut-off uses this computer's clock against PostgreSQL's now(), which is fine
-	 * while both run on one machine.
+	 * live import. The cut-off is PostgreSQL's own clock, read when this bean was created.
 	 */
 	@EventListener(ApplicationReadyEvent.class)
 	void resumeAtStartup() {
@@ -150,6 +156,9 @@ class ImportService {
 	 *
 	 * shortcut: only one app instance may run recovery; a second server would restart imports that are
 	 * still running on the first. Upgrade by recording which instance owns an import.
+	 *
+	 * shortcut: no retry limit; an import that crashes the app every time is restarted on every boot.
+	 * Upgrade by counting attempts.
 	 */
 	void resumeUnfinished(Instant createdBefore) {
 		record Unfinished(UUID id, long employerId) {
@@ -157,6 +166,7 @@ class ImportService {
 		var unfinished = db.sql("""
 				select id, employer_id from import_job
 				where status in ('PENDING', 'RUNNING') and created_at < ?
+				order by created_at
 				""").param(java.sql.Timestamp.from(createdBefore)).query(Unfinished.class).list();
 		for (Unfinished item : unfinished) {
 			try {
@@ -170,7 +180,27 @@ class ImportService {
 				JobExecution last = jobRepository.getLastJobExecution("payrollImport",
 						parametersFor(item.id(), item.employerId()));
 				if (last == null) {
-					log.info("Import {} has not started in Batch, leaving it", item.id());
+					// The waiting list was in memory, so a stop loses it; the import_job row is the durable record.
+					log.info("Import {} never started in Batch, starting it", item.id());
+					background.execute(() -> runImport(item.id(), item.employerId()));
+				}
+				else if (last.getStatus().isRunning()) {
+					// A kill leaves the execution STARTED with no end time (STARTING if the kill came between
+					// launch and the job starting, STOPPING if it came during a stop). Batch refuses to restart it
+					// (JobExecutionAlreadyRunningException) because it can't tell a dead run from a live one.
+					// Only we know it's dead: it was created before this app started. Not abandon: Batch
+					// refuses to abandon a STARTED execution, and an abandoned instance counts as finished,
+					// so restart would throw JobInstanceAlreadyCompleteException and the rest of the file
+					// would never be read.
+					log.info("Import {} is {} in Batch but its app is gone, continuing it", item.id(), last.getStatus());
+					JobExecution recovered = jobOperator.recover(last);
+					background.execute(() -> restart(item.id(), recovered));
+				}
+				else if (last.getStatus() == BatchStatus.COMPLETED) {
+					// A COMPLETED instance can't be restarted (JobInstanceAlreadyCompleteException). The rows are
+					// all saved; only our result is missing.
+					log.info("Import {} completed in Batch but its result was not saved, saving it", item.id());
+					listener.afterJob(last);
 				}
 				else if (last.getStatus() == BatchStatus.FAILED || last.getStatus() == BatchStatus.STOPPED) {
 					log.info("Continuing import {}", item.id());
