@@ -6,6 +6,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Optional;
@@ -22,6 +23,7 @@ import org.springframework.batch.core.launch.JobOperator;
 import org.springframework.batch.core.launch.JobRestartException;
 import org.springframework.batch.core.repository.JobRepository;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.task.AsyncTaskExecutor;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -61,6 +63,9 @@ class ImportService {
 	private final AsyncTaskExecutor background;
 
 	private final ImportStatusListener listener;
+
+	// Set once the app starts closing. Read by the import threads, so it must be volatile.
+	private volatile boolean shuttingDown;
 
 	// Set when this bean is created, which is before the web server takes any request.
 	private final Instant startedAt;
@@ -116,6 +121,14 @@ class ImportService {
 	}
 
 	private void runImport(UUID id, long employerId) {
+		// shortcut: an import that passes this check just before shutdown and starts after stopRunningImports
+		// looked is not stopped; it relies on the executor's phase wait. Upgrade by checking the flag again
+		// after jobOperator.start.
+		if (shuttingDown) {
+			// The import stays PENDING with its file, and resumeUnfinished starts it on the next boot.
+			log.info("Import {} not started: the app is shutting down", id);
+			return;
+		}
 		try {
 			jobOperator.start(payrollImport, parametersFor(id, employerId));
 		}
@@ -218,11 +231,79 @@ class ImportService {
 	}
 
 	private void restart(UUID id, JobExecution last) {
+		if (shuttingDown) {
+			log.info("Import {} not restarted: the app is shutting down", id);
+			return;
+		}
 		try {
 			jobOperator.restart(last);
 		}
 		catch (JobRestartException | RuntimeException ex) {
 			log.error("Import {} could not be restarted", id, ex);
+		}
+	}
+
+	/**
+	 * Runs when the app starts closing, before anything is shut down. Spring then stops lifecycle beans:
+	 * the task executor waits for running imports, but only up to
+	 * spring.lifecycle.timeout-per-shutdown-phase (30 s by default), and after that the database pool
+	 * is closed. So we ask Batch to stop here, and wait here too, so the wait does not depend on that
+	 * setting. spring.task.execution.shutdown.await-termination does not help: it waits only after the
+	 * pool is gone, and it would run imports still in the queue against the closed pool.
+	 *
+	 * Without this stop, the pool closes under a running chunk. The import then ends FAILED (and the
+	 * file is deleted, so it can never continue) or stays STARTED forever.
+	 */
+	@EventListener(ContextClosedEvent.class)
+	void stopAtShutdown() {
+		shuttingDown = true;
+		stopRunningImports(Duration.ofSeconds(30));
+	}
+
+	/**
+	 * Asks Batch to stop each running import, then waits until they have. STOPPING only asks: after the
+	 * chunk it is writing commits, the step sees STOPPING, ends, and the job is saved as STOPPED. The next
+	 * start continues after that chunk.
+	 *
+	 * Not jobOperator.stop(execution), for two reasons found in Batch 6.1.0:
+	 * - It saves the job as STOPPED with an end time at once, while the chunk is still running, so waiting
+	 *   for "not running" would return straight away and the database pool would close under the chunk.
+	 * - It borrows the running step's StepScope on this thread and then closes it. Closing the scope closes
+	 *   our step-scoped reader, which resets its line count to 0, so the chunk saves read.count 0 and the
+	 *   restart reads the whole file again (rows_read 8000 for a 5000-row file).
+	 *
+	 * So we write STOPPING to Batch's own table, in one statement that only changes an execution still
+	 * STARTING or STARTED. Reading the execution and saving it back would be a race: an import that
+	 * finished in between would be set back to STOPPING with no end time, and every later shutdown would
+	 * wait the full timeout for it.
+	 */
+	void stopRunningImports(Duration wait) {
+		var running = jobRepository.findRunningJobExecutions("payrollImport");
+		for (JobExecution execution : running) {
+			try {
+				db.sql("update batch_job_execution set status = 'STOPPING', version = version + 1, last_updated = now() "
+						+ "where job_execution_id = ? and status in ('STARTING', 'STARTED')")
+					.param(execution.getId())
+					.update();
+			}
+			catch (RuntimeException ex) {
+				// One failure must not stop the others being asked.
+				log.warn("Could not stop import execution {}", execution.getId(), ex);
+			}
+		}
+		var deadline = System.nanoTime() + wait.toNanos();
+		while (running.stream().anyMatch(e -> jobRepository.getJobExecution(e.getId()).getStatus().isRunning())) {
+			if (System.nanoTime() >= deadline) {
+				log.warn("Imports were still running after {}, closing anyway", wait);
+				return;
+			}
+			try {
+				Thread.sleep(100);
+			}
+			catch (InterruptedException ex) {
+				Thread.currentThread().interrupt();
+				return;
+			}
 		}
 	}
 

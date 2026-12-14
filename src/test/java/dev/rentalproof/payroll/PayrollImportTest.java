@@ -403,6 +403,66 @@ class PayrollImportTest {
 		}
 	}
 
+	/**
+	 * What a normal shutdown does: ask Batch to stop, and it finishes the chunk it is writing. The import
+	 * stays RUNNING with its file, so the next start carries on.
+	 */
+	@Test
+	void aStoppedImportKeepsItsFileAndContinuesLater(CapturedOutput output) throws Exception {
+		String job = null;
+		try (var pool = Executors.newFixedThreadPool(2)) {
+			// Hold E0002500 so the import waits in chunk 3 (rows 2,001 to 3,000), like the deadlock test.
+			var upload = transaction.execute(status -> {
+				UUID other = db.sql("""
+						insert into import_job (employer_id, file_name)
+						select id, 'other.csv' from employer where name = 'Acme Pty Ltd' returning id
+						""").query(UUID.class).single();
+				save(other, "E0002500");
+				var started = pool.submit(() -> startUpload("acme", generate(5000, 0)));
+				await().until(() -> db.sql("select count(*) from pg_locks where not granted").query(Long.class).single() > 0);
+				try {
+					// On another thread: here, Batch's writes would join this transaction and be rolled back.
+					// And stop must be saved before chunk 3 can commit, or the import would just complete.
+					pool.submit(() -> service.stopRunningImports(Duration.ZERO)).get();
+				}
+				catch (Exception ex) {
+					throw new IllegalStateException(ex);
+				}
+				status.setRollbackOnly();
+				return started;
+			});
+			job = upload.get();
+			String id = job;
+			// Batch writes STOPPED before our listener runs; this line comes after it.
+			await().atMost(Duration.ofSeconds(30))
+				.until(() -> output.getAll()
+					.lines()
+					.anyMatch(line -> line.contains(id) && line.contains("status: [STOPPED]")));
+
+			UUID uuid = UUID.fromString(job);
+			assertThat(db.sql("select status || ' ' || (finished_at is null) from import_job where id = ?")
+				.param(uuid)
+				.query(String.class)
+				.single()).isEqualTo("RUNNING true");
+			assertThat(db.sql("select rows_read from import_job where id = ?").param(uuid).query(Long.class).single())
+				.isEqualTo(3000);
+			assertThat(uploadDir.resolve(job + ".csv")).exists();
+
+			service.resumeUnfinished(dbNow());
+			awaitFinished(uuid);
+
+			assertProgress(job, "COMPLETED", 5000, 5000, 0, 0);
+			waitUntilFileIsGone(job);
+			assertThat(db.sql(EXECUTIONS).param(job).query(String.class).list()).hasSize(2);
+		}
+		finally {
+			if (job != null) {
+				awaitFinished(UUID.fromString(job));
+				Files.deleteIfExists(uploadDir.resolve(job + ".csv"));
+			}
+		}
+	}
+
 	@Test
 	void anImportThatNeverStartedIsStarted() throws Exception {
 		UUID job = db.sql("""
