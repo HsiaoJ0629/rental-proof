@@ -75,6 +75,10 @@ Then think about size: what happens if all 1,000,000 rows are bad? Pick a limit 
 3. Upload the million-row file and stop the app with `Ctrl+C` after a few seconds. Start it again and
    check the progress. What's wrong? Don't fix it; that's Milestone 4.
 
+   Answer: nothing continues the import, so it stays RUNNING for ever,
+   and its uploaded file stays on disk. Milestone 4 fixes this; see
+   [milestone-4.md](milestone-4.md) for what Ctrl+C does now.
+
 ## Interview questions
 
 **How do you import a very large file?**

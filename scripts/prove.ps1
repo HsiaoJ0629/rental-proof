@@ -3,7 +3,8 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 #
-# It grows with each milestone. Now it checks startup, logins, roles, a real import, share codes and verifications through Kafka.
+# It grows with each milestone. Now it checks startup, logins, roles, a real import, share codes and verifications through Kafka,
+# and that an import cut off by a hard kill finishes after the app starts again.
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -41,17 +42,27 @@ Write-Host 'Running all tests and building the app...'
 .\mvnw.cmd -q -B clean package
 Assert-LastCommand 'Build'
 
-Write-Host 'Starting the app (log: target/app.log)...'
 $jar = (Get-ChildItem target/rental-proof-*.jar | Select-Object -First 1).FullName
-$app = Start-Process java -ArgumentList '-jar', "`"$jar`"", '--spring.profiles.active=local' `
-    -RedirectStandardOutput target/app.log -RedirectStandardError target/app-error.log -NoNewWindow -PassThru
-try {
+
+# Starts the jar and waits until it answers /actuator/health. Returns the process.
+function Start-App($logFile, $errorFile) {
+    Write-Host "Starting the app (log: $logFile)..."
+    $process = Start-Process java -ArgumentList '-jar', "`"$jar`"", '--spring.profiles.active=local' `
+        -RedirectStandardOutput $logFile -RedirectStandardError $errorFile -NoNewWindow -PassThru
+    # Set before waiting, so the caller's finally can stop it even if the wait throws.
+    $script:started += $process
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Status '/actuator/health') -ne '200') {
-        if ($app.HasExited) { throw 'The app stopped while starting. See target/app.log.' }
-        if ((Get-Date) -gt $deadline) { throw 'The app was not healthy after 60 seconds. See target/app.log.' }
+        if ($process.HasExited) { throw "The app stopped while starting. See $logFile." }
+        if ((Get-Date) -gt $deadline) { throw "The app was not healthy after 60 seconds. See $logFile." }
         Start-Sleep -Milliseconds 500
     }
+    $process
+}
+
+$script:started = @()
+try {
+    $app = Start-App 'target/app.log' 'target/app-error.log'
 
     Test-Result 'no login is rejected' 401 (Get-Status '/me')
     Test-Result 'employer can log in' 200 (Get-Status '/me' 'acme')
@@ -117,10 +128,41 @@ try {
     Test-Result 'the message is only the id' "$id`t$id" $line
     $out = docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group rental-proof
     Test-Result 'the app reads the topic as group rental-proof' $true ([bool]($out | Select-String -SimpleMatch 'verification-requests'))
+
+    # A hard kill partway through a big import. Stop-Process -Force gives the app no chance to tidy up,
+    # the same as a crash or power cut.
+    $psql = { param($sql) docker compose exec -T postgres psql -U rentalproof -d rentalproof -tAc $sql }
+    java src/test/java/dev/rentalproof/payroll/PayrollFileGenerator.java 200000 data/prove-kill.csv 0 | Out-Null
+    $status = curl.exe -s -o data/prove-kill.json -w '%{http_code}' -u acme:demo-only -F 'file=@data/prove-kill.csv' http://127.0.0.1:8080/imports
+    Test-Result 'big import is accepted' 202 $status
+    $killId = (Get-Content data/prove-kill.json -Raw | ConvertFrom-Json).id
+    $deadline = (Get-Date).AddSeconds(60)
+    do {
+        Start-Sleep -Milliseconds 200
+        $progress = curl.exe -s -u acme:demo-only "http://127.0.0.1:8080/imports/$killId" | ConvertFrom-Json
+    } until ($progress.rowsRead -ge 10000 -or (Get-Date) -gt $deadline)
+    Stop-Process -Id $app.Id -Force
+    $app.WaitForExit()
+    Test-Result 'killed mid-import' 'RUNNING true' (& $psql "select status || ' ' || (finished_at is null) from import_job where id = '$killId'")
+    Test-Result 'a kill leaves Batch STARTED' 'STARTED' (& $psql "select e.status from batch_job_execution e join batch_job_execution_params p on p.job_execution_id = e.job_execution_id where p.parameter_name = 'importId' and p.parameter_value = '$killId'")
+
+    $app = Start-App 'target/app-2.log' 'target/app-2-error.log'
+    $deadline = (Get-Date).AddSeconds(120)
+    do {
+        Start-Sleep -Milliseconds 500
+        $progress = curl.exe -s -u acme:demo-only "http://127.0.0.1:8080/imports/$killId" | ConvertFrom-Json
+    } until ($progress.finishedAt -or (Get-Date) -gt $deadline)
+    Test-Result 'killed import completes after restart' 'COMPLETED' $progress.status
+    Test-Result 'no row counted twice' 200000 $progress.rowsRead
+    Test-Result 'rows rejected' 0 $progress.rowsRejected
+    Test-Result 'file deleted' False (Test-Path "data/uploads/$killId.csv")
+    Test-Result 'one instance, two executions' 2 (& $psql "select count(*) from batch_job_execution_params where parameter_name = 'importId' and parameter_value = '$killId'")
 }
 finally {
-    # Runs even when a check fails, so the app isn't left running in the background.
-    if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+    # Runs even when a check fails, so no app is left running in the background.
+    foreach ($process in $script:started) {
+        if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+    }
 }
 
 if ($script:failed -gt 0) { Write-Host "$($script:failed) check(s) failed." -ForegroundColor Red; exit 1 }

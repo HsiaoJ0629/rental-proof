@@ -32,6 +32,13 @@ class ImportStatusListener implements JobExecutionListener {
 	@Override
 	public void afterJob(JobExecution execution) {
 		UUID id = importId(execution);
+		if (execution.getStatus() == BatchStatus.STOPPED) {
+			// STOPPED means we asked it to pause (a normal shutdown) and it can continue: the chunk it
+			// was writing is saved. FAILED means something broke. So leave import_job RUNNING and keep
+			// the file, and resumeUnfinished carries on at the next start. Treating it as FAILED would
+			// delete the file and the import could never finish.
+			return;
+		}
 		boolean completed = execution.getStatus() == BatchStatus.COMPLETED;
 		// Count the saved rows once, here. Counting after every chunk would get slower and slower.
 		db.sql("""
