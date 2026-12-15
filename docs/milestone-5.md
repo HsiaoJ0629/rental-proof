@@ -41,8 +41,8 @@ idempotent consumer).
 
 Warning: `docker compose down -v` deletes all local data. Only made-up data is in there.
 
-Needs payroll for `E0000001`, otherwise the answer is `NO_DATA` and not `MEETS`. The lines below include the
-import from Milestone 3's Try it; skip them if you did that and still have the data.
+Needs payroll for `E0000001`, otherwise the answer is `NO_DATA` and not `MEETS`. If you keep your data (leave out `docker compose down -v`) and already did Milestone 3's import, you can skip
+the import lines.
 
 In one terminal:
 
@@ -104,7 +104,8 @@ Three warnings:
   `down`. `docker compose stop kafka` keeps them.
 
 What I saw, in Windows PowerShell 5.1 (transcript: the file `s4-tryit.txt` in the session scratchpad, driven
-by a script that ran these lines in this order and filled in the ids). While Kafka was stopped:
+by a script that ran these lines in this order and filled in the ids; after the kill it ran an outbox-only psql
+query rather than the same psql line again, with the same result). While Kafka was stopped:
 
 ```
 {"id":"afb56b40-3349-4cff-984a-035319c5316e"}
@@ -214,7 +215,7 @@ duplicate, never a loss.
 **Why did the answer change from 503 to 202?**
 The send is no longer part of the request, so a down broker cannot fail it. Before, the app sent after the
 commit and gave 503 when the send failed, but the share code was already used up and the row stayed PENDING.
-The old `prove.ps1` check of this contract fails on the old code: `verification accepted while Kafka is down
+The new `prove.ps1` check, run against the old code from main, fails: `verification accepted while Kafka is down
 (expected '202', got '503')` (`run3-mutation-b.txt` in the scratchpad). That is a contract change for any
 client that retried on 503, and it is what lets the agent's request succeed while Kafka is down.
 
