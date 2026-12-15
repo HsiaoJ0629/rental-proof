@@ -183,9 +183,12 @@ for the rest.
    outbox insert line inside it, and after the closing `});` add
    `db.sql("insert into verification_outbox (verification_id) values (?)").param(newId).update();`
    and `return newId;`. Result (`s4-break-3.txt`): 20 tests run, 0 fail. I then ran the whole suite on this
-   change (`s4-break-3-full.txt`): `./mvnw test` ran 80 tests and all passed. **This mutation survives.** It
-   is the bug the outbox exists to prevent (the verification commits, the app dies before the outbox insert,
-   and the verification is PENDING for ever) and no test notices. It is listed under "What's still weak".
+   change (`s4-break-3-full.txt`): `./mvnw test` ran 80 tests and all passed. This mutation survived
+   Milestone 5: it is the bug the outbox exists to prevent (the verification commits, the app dies before
+   the outbox insert, and the verification is PENDING for ever) and no test noticed. A follow-up added
+   `VerificationPublishFailureTest.aFailedOutboxInsertLeavesNoVerificationAndKeepsTheCode`, which makes the
+   outbox insert fail with a PostgreSQL trigger. With this change it now fails with `expected: 0L`: a
+   verification row was left behind.
 7. Remove `@Scheduled` and its `initialDelayString` line from `relay`. Result (`s4-break-4.txt`): 20 tests
    run, 10 fail (1 failure and 9 errors). Without the schedule nothing ever runs the relay.
 
@@ -239,6 +242,3 @@ client that retried on 503, and it is what lets the agent's request succeed whil
 - **The shutdown test pins the combined effect of two waits.** `OutboxShutdownTest` passes because the
   scheduler waits for the round and `KafkaProducer.close` also waits for the stuck send. Shortening the
   shutdown-phase timeout to 1 second still passed, so the test does not prove the scheduler's wait alone.
-- **A surviving mutation: the outbox insert outside the transaction.** Break it 6 passes all 80 tests, so
-  nothing guards the "same transaction" half of the design. A test would have to make the outbox insert
-  fail and then expect that no verification row (and no used-up share code) was left.

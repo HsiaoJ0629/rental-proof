@@ -89,6 +89,44 @@ class VerificationPublishFailureTest {
 		await().atMost(Duration.ofSeconds(5)).until(() -> outboxCount() == 0);
 	}
 
+	@Test
+	void aFailedOutboxInsertLeavesNoVerificationAndKeepsTheCode() throws Exception {
+		String code = JsonPath.read(mvc
+			.perform(post("/share-codes").with(httpBasic("acme", password))
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"employeeRef\":\"E1\"}"))
+			.andReturn()
+			.getResponse()
+			.getContentAsString(), "$.code");
+		// A trigger is SQL that PostgreSQL runs on every insert into a table. This one makes the outbox
+		// insert fail, standing in for a crash between the two inserts. If the outbox insert ran in its
+		// own transaction, the verification and the used-up code would already be committed here, and
+		// the request would stay PENDING forever with no message to send.
+		db.sql("""
+				create function fail_outbox_insert() returns trigger language plpgsql
+				as $$ begin raise exception 'test: outbox insert failed'; end $$
+				""").update();
+		db.sql("""
+				create trigger fail_outbox_insert before insert on verification_outbox
+				for each row execute function fail_outbox_insert()
+				""").update();
+		try {
+			try {
+				verify(code);
+			}
+			catch (Exception expected) {
+				// MockMvc rethrows the unhandled database error instead of answering 500.
+			}
+		}
+		finally {
+			db.sql("drop trigger fail_outbox_insert on verification_outbox").update();
+			db.sql("drop function fail_outbox_insert()").update();
+		}
+
+		assertThat(db.sql("select count(*) from verification").query(Long.class).single()).isZero();
+		assertThat(db.sql("select count(*) from share_code where used_at is null").query(Long.class).single()).isOne();
+	}
+
 	private long outboxCount() {
 		return db.sql("select count(*) from verification_outbox").query(Long.class).single();
 	}
