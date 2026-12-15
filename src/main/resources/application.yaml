@@ -48,7 +48,7 @@ spring:
         # outbox relay's scheduler thread, so a stuck broker would hold up the relay, not an HTTP request.
         max.block.ms: 5000
         # These values limit how long one relay send can take and must stay below the relay's
-        # get(10, SECONDS). Otherwise a send the relay gave up on can still be delivered later and is
+        # OutboxRelay.SEND_WAIT. Otherwise a send the relay gave up on can still be delivered later and is
         # then sent again (harmless, but a duplicate).
         # Kafka needs delivery.timeout.ms >= linger.ms + request.timeout.ms.
         delivery.timeout.ms: 8000

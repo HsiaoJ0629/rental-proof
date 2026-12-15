@@ -1,5 +1,8 @@
 # Milestone 3: proving income
 
+> This describes the code as of the PR #2 merge commit (`dc4624d`). Milestone 5 replaced the
+> send-after-commit and the 503 with a transactional outbox: see [milestone-5.md](milestone-5.md).
+
 An employer gives a renter a one-time code. The renter gives it to an agent. The agent sends the code and a
 minimum income and gets back only MEETS, DOES_NOT_MEET or NO_DATA, never the income itself. The decision
 happens in the background through Kafka.
@@ -91,7 +94,7 @@ every verification that has been PENDING for more than a minute. Write the tests
 Hint: why is it safe to send the same ID twice? Then think: what does this share with a transactional
 outbox, and what is still missing?
 
-**Break it.** Do these in a copy of the project (`git worktree add ../rental-proof-break HEAD`) so your own
+**Break it.** Do these in a copy of the project (`git worktree add ../rental-proof-break dc4624d`) so your own
 files stay clean. Guess the result before each one, and undo it afterwards (`git checkout -- .` in the copy).
 `cd` into the copy, then run the tests each time with
 `.\mvnw.cmd -q test "-Dtest=VerificationTest,VerificationKafkaTest,VerificationPublishFailureTest"`.

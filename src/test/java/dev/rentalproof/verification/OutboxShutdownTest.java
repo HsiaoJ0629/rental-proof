@@ -23,9 +23,10 @@ import dev.rentalproof.RentalProofApplication;
 
 /**
  * Closes a real application while a relay round is stuck in send() (Kafka is paused), then reads the
- * database afterwards. The round holds a connection and a row lock, so close() has to wait for it
- * before the database pool closes. Own application and containers for the same reason as
- * PayrollShutdownTest.
+ * database afterwards. It proves that close() does not break such a round (no closed-pool errors) and
+ * that the outbox row survives. It does not isolate the scheduler's shutdown wait: KafkaProducer.close
+ * also waits for the in-flight send, and shortening the shutdown-phase timeout to 1 s still passed.
+ * Own application and containers for the same reason as PayrollShutdownTest.
  */
 @ExtendWith(OutputCaptureExtension.class)
 class OutboxShutdownTest {
@@ -72,8 +73,8 @@ class OutboxShutdownTest {
 				});
 				context.close();
 
-				// The round ended (and logged) before close() returned; if close() had not waited, the
-				// database pool would have been closed under it.
+				// The round ended (and logged) before close() returned, without closed-pool errors. Which wait
+				// (scheduler or producer close) made that true is not isolated here.
 				assertThat(output.getAll()).contains("Could not send verification(s) to Kafka; will retry");
 				assertThat(output.getAll()).doesNotContain("has been closed").doesNotContain("Connection is closed");
 				try (Statement st = check.createStatement();

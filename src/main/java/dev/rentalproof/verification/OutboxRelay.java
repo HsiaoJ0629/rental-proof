@@ -38,7 +38,8 @@ class OutboxRelay {
 		this.transaction = transaction;
 	}
 
-	// initialDelay: without it Spring runs the first round at startup, before the app is ready.
+	// initialDelay: without it a huge poll-delay would still run one round at startup, so tests could
+	// not turn the scheduler off.
 	@Scheduled(fixedDelayString = "${rentalproof.outbox.poll-delay-ms:500}",
 			initialDelayString = "${rentalproof.outbox.poll-delay-ms:500}")
 	void relay() {
@@ -58,8 +59,9 @@ class OutboxRelay {
 		// round stops at the first failure, so a dead broker costs one such wait per round. A slow
 		// broker that still answers can make a round longer.
 		// At shutdown the scheduler waits for a running round only up to
-		// spring.lifecycle.timeout-per-shutdown-phase. A round cut off then is rolled back, so its
-		// messages are sent again later (harmless: decide only changes PENDING rows).
+		// spring.lifecycle.timeout-per-shutdown-phase, and the producer's close also waits for an
+		// in-flight send. Only a round that outlives both waits is rolled back, so its messages are
+		// sent again later (harmless: decide only changes PENDING rows).
 		transaction.executeWithoutResult(status -> {
 			List<UUID> ids = db.sql("""
 					select verification_id from verification_outbox

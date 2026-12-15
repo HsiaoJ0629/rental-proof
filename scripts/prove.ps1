@@ -182,8 +182,10 @@ try {
     Assert-LastCommand 'docker compose up'
     $app = Start-App 'target/app-3.log' 'target/app-3-error.log'
     # A hard-killed consumer stays a member of its group until session.timeout.ms (45 s by default with
-    # the classic protocol) runs out, so the new instance gets its partitions only after that. Without
-    # a long deadline this check would fail even though nothing is wrong.
+    # the classic protocol) runs out, so the new instance gets its partitions only after that. After a
+    # broker restart the group coordinator restarts every member's timer, so the 45 s runs from Kafka
+    # coming back, not from the kill. Without a long deadline this check would fail even though nothing
+    # is wrong.
     $deadline = (Get-Date).AddSeconds(120)
     do {
         Start-Sleep -Milliseconds 500

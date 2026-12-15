@@ -12,7 +12,7 @@ All data is made up.
 |---|---|
 | **Spring Batch** | Imports large payroll files in chunks of 1,000 rows. Each chunk is saved with its row errors and counters in one transaction. Bad rows are kept with a reason instead of failing the file. |
 | **Crash recovery** | After a stop or a hard kill, cut-off imports carry on from their last saved chunk when the app starts again. No row is counted twice. |
-| **Kafka** | Verifications are decided in the background. The message is sent only after the database commit. A timeout returns 503 so the agent knows the request wasn't queued. |
+| **Kafka** | Verifications are decided in the background. The request writes the verification and an outbox row in one transaction (the agent gets 202). A relay reads the outbox with `FOR UPDATE SKIP LOCKED`, sends to Kafka and deletes the row once Kafka acknowledges. Delivery is at-least-once and the consumer is idempotent. |
 | **PostgreSQL** | Flyway migrations and unique constraints. Every insert that can be retried uses `ON CONFLICT DO NOTHING`. Share codes are stored only as hashes. |
 | **Security** | Employers and agents have separate roles. The employer is always taken from the login, never from the request. A request for another employer's data looks the same as a request for data that doesn't exist. |
 
@@ -49,6 +49,9 @@ and what found it. Some highlights:
 - In Milestone 3, the critic stopped eight problems. Most were found by reviewing the plan, before any code existed.
 - In Milestone 4, ten mistakes are recorded, most found by the critic. One plan would have waited for imports after the database
   pool had already closed. The critic found it by closing the real app and reading its log.
+- In Milestone 5, the critic ran the plan's SQL and tests before any code was written and found handoff bugs
+  (for example `count(*) ... for update` is a PostgreSQL error), and a mutation showed a shutdown test
+  could not tell which of two waits made it pass. [docs/milestone-5.md](docs/milestone-5.md) lists what is still weak.
 
 ## Run it
 
@@ -66,11 +69,10 @@ powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 ```
 
 Each milestone has a walkthrough with requests to try and exercises that break the code on purpose:
-[1 Skeleton](docs/milestone-1.md) · [2 Import](docs/milestone-2.md) · [3 Verification](docs/milestone-3.md) · [4 Crash recovery](docs/milestone-4.md).
+[1 Skeleton](docs/milestone-1.md) · [2 Import](docs/milestone-2.md) · [3 Verification](docs/milestone-3.md) · [4 Crash recovery](docs/milestone-4.md) · [5 Outbox](docs/milestone-5.md).
 
 ## Known limits
 
 These are written down as `shortcut:` comments in the code:
 - **Uploaded files are on one machine's disk.** A second server couldn't see them; shared storage such as S3 would fix this.
 - **Only one app instance may run recovery.** Otherwise two servers could restart the same import.
-- **A crash can leave a verification PENDING forever.** If the app dies between the database commit and the Kafka send, nothing sends it again. An outbox table would fix this.
