@@ -44,10 +44,12 @@ spring:
       auto-offset-reset: earliest
     producer:
       properties:
-        # Without this, send() can block an HTTP request for 60 s while the broker is down.
+        # Without this, send() can block for 60 s while the broker is down. send() runs only on the
+        # outbox relay's scheduler thread, so a stuck broker would hold up the relay, not an HTTP request.
         max.block.ms: 5000
-        # Delivery must give up before the 10 s wait in VerificationService does. Otherwise a send
-        # that already got a 503 could still go through later and decide a row we said was not queued.
+        # These values limit how long one relay send can take and must stay below the relay's
+        # OutboxRelay.SEND_WAIT. Otherwise a send the relay gave up on can still be delivered later and is
+        # then sent again (harmless, but a duplicate).
         # Kafka needs delivery.timeout.ms >= linger.ms + request.timeout.ms.
         delivery.timeout.ms: 8000
         request.timeout.ms: 5000

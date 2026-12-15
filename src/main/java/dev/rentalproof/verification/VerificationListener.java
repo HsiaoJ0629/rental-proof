@@ -24,7 +24,8 @@ class VerificationListener {
 	// group, two app instances would both decide every verification.
 	//
 	// At-least-once: the position (offset) is saved only after this method returns. If the app
-	// crashes between decide and that save, the message comes again. That is harmless because decide
+	// crashes between decide and that save, the message comes again. The outbox relay can also resend a message (a crash after Kafka
+	// acknowledged it but before the outbox row was deleted). Both are harmless because decide
 	// only changes rows that are still PENDING.
 	//
 	// Never throw here: a throw makes Spring Kafka retry the message about 10 times.
