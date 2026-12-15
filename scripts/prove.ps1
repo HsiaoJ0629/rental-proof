@@ -4,7 +4,8 @@
 #   powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 #
 # It grows with each milestone. Now it checks startup, logins, roles, a real import, share codes and verifications through Kafka,
-# and that an import cut off by a hard kill finishes after the app starts again.
+# that an import cut off by a hard kill finishes after the app starts again, and that a verification
+# accepted while Kafka is down survives a hard kill (it waits in the outbox) and is decided after a restart.
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -73,8 +74,8 @@ try {
     Test-Result 'unknown import gives 404, not 403' 404 (Get-Status "/imports/$([guid]::NewGuid())" 'acme')
 
     $tables = docker compose exec -T postgres psql -U rentalproof -d rentalproof -tAc `
-        "select count(*) from pg_tables where tablename in ('employer','app_user','import_job','payroll_record','import_error','share_code','verification')"
-    Test-Result 'all seven tables exist' 7 $tables
+        "select count(*) from pg_tables where tablename in ('employer','app_user','import_job','payroll_record','import_error','share_code','verification','verification_outbox')"
+    Test-Result 'all eight tables exist' 8 $tables
 
     docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list | Out-Null
     Test-Result 'Kafka answers' 0 $LASTEXITCODE
@@ -157,12 +158,54 @@ try {
     Test-Result 'rows rejected' 0 $progress.rowsRejected
     Test-Result 'file deleted' False (Test-Path "data/uploads/$killId.csv")
     Test-Result 'one instance, two executions' 2 (& $psql "select count(*) from batch_job_execution_params where parameter_name = 'importId' and parameter_value = '$killId'")
+
+    # Kafka down, then the app killed. The verification must wait in the outbox table (in PostgreSQL),
+    # so the kill loses nothing, and be decided once Kafka and a new app instance are back.
+    docker compose stop kafka
+    Assert-LastCommand 'docker compose stop kafka'
+    Set-Content -Encoding ascii data/share-code-e1-outbox.json '{"employeeRef":"E0000001"}'
+    curl.exe -s -o data/share-code-e1-outbox-response.json -u acme:demo-only -X POST -H 'Content-Type: application/json' -d '@data/share-code-e1-outbox.json' http://127.0.0.1:8080/share-codes
+    $outboxCode = (Get-Content data/share-code-e1-outbox-response.json -Raw | ConvertFrom-Json).code
+    # E0000001 always earns at least 30000, so this verification must say MEETS.
+    Set-Content -Encoding ascii data/verify-outbox.json ('{"shareCode":"' + $outboxCode + '","minimumAnnualIncome":30000}')
+    $status = curl.exe -s -o data/verification-outbox.json -w '%{http_code}' -u agent:demo-only -X POST -H 'Content-Type: application/json' -d '@data/verify-outbox.json' http://127.0.0.1:8080/verifications
+    Test-Result 'verification accepted while Kafka is down' 202 $status
+    $queuedId = (Get-Content data/verification-outbox.json -Raw | ConvertFrom-Json).id
+    $queued = curl.exe -s -u agent:demo-only "http://127.0.0.1:8080/verifications/$queuedId" | ConvertFrom-Json
+    Test-Result 'queued verification is PENDING' 'PENDING' $queued.status
+    Test-Result 'queued in the outbox' 1 (& $psql "select count(*) from verification_outbox where verification_id = '$queuedId'")
+    Stop-Process -Id $app.Id -Force
+    $app.WaitForExit()
+    # Checked before Kafka returns, so the row can only be there because the kill did not lose it.
+    Test-Result 'outbox row survives the kill' 1 (& $psql "select count(*) from verification_outbox where verification_id = '$queuedId'")
+    docker compose up -d --wait
+    Assert-LastCommand 'docker compose up'
+    $app = Start-App 'target/app-3.log' 'target/app-3-error.log'
+    # A hard-killed consumer stays a member of its group until session.timeout.ms (45 s by default with
+    # the classic protocol) runs out, so the new instance gets its partitions only after that. Without
+    # a long deadline this check would fail even though nothing is wrong.
+    $deadline = (Get-Date).AddSeconds(120)
+    do {
+        Start-Sleep -Milliseconds 500
+        $answer = curl.exe -s -u agent:demo-only "http://127.0.0.1:8080/verifications/$queuedId" | ConvertFrom-Json
+    } until ($answer.status -eq 'DONE' -or (Get-Date) -gt $deadline)
+    Test-Result 'queued verification decided after restart' 'MEETS' $answer.result
+    # The listener can mark DONE a moment before the relay's delete commits, so poll briefly.
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        $left = & $psql "select count(*) from verification_outbox where verification_id = '$queuedId'"
+        if ("$left" -eq '0') { break }
+        Start-Sleep -Milliseconds 500
+    } until ((Get-Date) -gt $deadline)
+    Test-Result 'outbox empty after restart' 0 $left
 }
 finally {
     # Runs even when a check fails, so no app is left running in the background.
     foreach ($process in $script:started) {
         if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
     }
+    # If a check threw while Kafka was stopped, bring it back so the next run starts clean.
+    docker compose up -d kafka
 }
 
 if ($script:failed -gt 0) { Write-Host "$($script:failed) check(s) failed." -ForegroundColor Red; exit 1 }
