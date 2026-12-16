@@ -134,7 +134,7 @@ The outbox row was gone afterwards (`outbox_rows` 0). In `s4-app-2.log` the app 
 5. `VerificationListener.java`: why a second delivery is harmless
 6. `OutboxRelayTest.java`: the lock tests (a skipped row, a row that stays locked during the send)
 7. `VerificationKafkaTest.java`, `VerificationPublishFailureTest.java`: a verification committed but never sent is still decided, and a request is kept while Kafka is down
-8. `OutboxShutdownTest.java`: closing the app while a round is stuck in `send()`
+8. `OutboxShutdownTest.java`: closing the app while a round is stuck in `send()`, and while a round is stuck waiting on a table lock in PostgreSQL
 9. `scripts/prove.ps1`, the part that stops Kafka: the same story as "Try it", with a hard kill
 
 ## Your turn
@@ -239,6 +239,8 @@ client that retried on 503, and it is what lets the agent's request succeed whil
 - **The eight-table check can't catch a missing migration on a reused volume.** `prove.ps1` (lines 76 to 78)
   counts the tables, and they are already there on a volume that was created by older code. It only catches
   a missing migration after `docker compose down -v`, which I did not run for this check.
-- **The shutdown test pins the combined effect of two waits.** `OutboxShutdownTest` passes because the
-  scheduler waits for the round and `KafkaProducer.close` also waits for the stuck send. Shortening the
-  shutdown-phase timeout to 1 second still passed, so the test does not prove the scheduler's wait alone.
+- **The first shutdown test pins the combined effect of two waits.** `closingTheApplicationWaitsForARoundStuckInSend`
+  passes because the scheduler waits for the round and `KafkaProducer.close` also waits for the stuck send.
+  Shortening the shutdown-phase timeout to 1 second still passed. A later test,
+  `closingTheApplicationWaitsForARoundStuckInTheDatabase`, holds the round on a table lock before it reaches
+  Kafka, so only the scheduler's wait can hold `close()`. With the timeout at 1 second it fails.

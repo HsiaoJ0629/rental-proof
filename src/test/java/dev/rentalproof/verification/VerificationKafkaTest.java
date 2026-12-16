@@ -109,10 +109,14 @@ class VerificationKafkaTest {
 		kafka.send("verification-requests", key, null).get();
 
 		await().atMost(Duration.ofSeconds(10)).until(() -> output.getAll().contains("is not a verification id; skipped"));
-		// Give a retry or the error handler time to show up.
-		Thread.sleep(2000);
-		assertThat(count(output.getAll(), "is not a verification id; skipped")).isEqualTo(1);
-		assertThat(output.getAll()).doesNotContain(" ERROR ").doesNotContain(key);
+		// Give a retry or the error handler time to show up: the count must stay at exactly 1.
+		await().during(Duration.ofSeconds(2))
+			.atMost(Duration.ofSeconds(5))
+			.until(() -> count(output.getAll(), "is not a verification id; skipped") == 1);
+		// Only errors about this topic: an unrelated ERROR line from another bean must not fail this test.
+		assertThat(output.getAll().lines().filter(l -> l.contains(" ERROR ") && l.contains(VerificationTopic.NAME)))
+			.isEmpty();
+		assertThat(output.getAll()).doesNotContain(key);
 	}
 
 	@Test
