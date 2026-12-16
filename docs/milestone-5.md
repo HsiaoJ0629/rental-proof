@@ -236,9 +236,11 @@ client that retried on 503, and it is what lets the agent's request succeed whil
 - **After a hard kill, decisions wait for the old consumer to time out.** In `run1-app-3.log` the app
   logged `Started` at 10:03:22.662 and `partitions assigned` at 10:03:59.317. `prove.ps1` explains why (a
   killed consumer stays in its group until `session.timeout.ms`, 45 s by default) and waits for it.
-- **The eight-table check can't catch a missing migration on a reused volume.** `prove.ps1` (lines 76 to 78)
-  counts the tables, and they are already there on a volume that was created by older code. It only catches
-  a missing migration after `docker compose down -v`, which I did not run for this check.
+- **The eight-table check couldn't catch a missing migration on a reused volume.** `prove.ps1` counted the
+  tables, and they are already there on a volume that was created by older code. Flyway doesn't object
+  either: a jar without `V7` still starts and only logs a warning that the schema is newer. A later change
+  replaced the count with a comparison of migration versions in the source folder, the jar and
+  `flyway_schema_history`. A jar with `V7` taken out now fails both checks.
 - **The first shutdown test pins the combined effect of two waits.** `closingTheApplicationWaitsForARoundStuckInSend`
   passes because the scheduler waits for the round and `KafkaProducer.close` also waits for the stuck send.
   Shortening the shutdown-phase timeout to 1 second still passed. A later test,

@@ -73,9 +73,24 @@ try {
     # MockMvc can't catch this one: if the error page is blocked, a 404 turns into a 403 (Milestone 1).
     Test-Result 'unknown import gives 404, not 403' 404 (Get-Status "/imports/$([guid]::NewGuid())" 'acme')
 
-    $tables = docker compose exec -T postgres psql -U rentalproof -d rentalproof -tAc `
-        "select count(*) from pg_tables where tablename in ('employer','app_user','import_job','payroll_record','import_error','share_code','verification','verification_outbox')"
-    Test-Result 'all eight tables exist' 8 $tables
+    # Flyway records every migration it applied in flyway_schema_history. Counting tables is not enough:
+    # on a database kept from an earlier run the tables are already there, even if this jar lost a
+    # migration. Flyway would not complain either: by default it ignores applied versions it has no file
+    # for ("future" migrations, from a newer app). So compare the versions in the source folder, in the
+    # jar, and in the database. A fresh deploy of a jar that lost a file would fail; this fails first.
+    $sourceVersions = (Get-ChildItem src/main/resources/db/migration/V*__*.sql |
+        ForEach-Object { [int]($_.Name -replace '^V(\d+)__.*$', '$1') } | Sort-Object) -join ','
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($jar)
+    try {
+        $jarVersions = ($zip.Entries | Where-Object FullName -match '^BOOT-INF/classes/db/migration/V(\d+)__.*\.sql$' |
+            ForEach-Object { [int]($_.Name -replace '^V(\d+)__.*$', '$1') } | Sort-Object) -join ','
+    }
+    finally { $zip.Dispose() }
+    $appliedVersions = docker compose exec -T postgres psql -U rentalproof -d rentalproof -tAc `
+        "select string_agg(version, ',' order by version::int) from flyway_schema_history where success and version is not null"
+    Test-Result 'jar has every migration file' $sourceVersions $jarVersions
+    Test-Result 'database applied exactly the jar''s migrations' $jarVersions $appliedVersions
 
     docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list | Out-Null
     Test-Result 'Kafka answers' 0 $LASTEXITCODE
