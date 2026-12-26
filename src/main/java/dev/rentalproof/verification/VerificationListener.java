@@ -28,7 +28,8 @@ class VerificationListener {
 	// acknowledged it but before the outbox row was deleted). Both are harmless because decide
 	// only changes rows that are still PENDING.
 	//
-	// Never throw here: a throw makes Spring Kafka retry the message about 10 times.
+	// A throw goes to the error handler in VerificationTopic. NotAVerificationIdException goes straight
+	// to the dead-letter topic; most other exceptions are retried first.
 	@KafkaListener(topics = VerificationTopic.NAME)
 	// required = false: a record with a null value (a "tombstone") would otherwise fail before reaching us.
 	void on(@Payload(required = false) String message) {
@@ -38,8 +39,9 @@ class VerificationListener {
 		}
 		catch (IllegalArgumentException e) {
 			// The payload is not logged: it could be anything.
-			log.warn("Message on {} is not a verification id; skipped", VerificationTopic.NAME);
-			return;
+			log.warn("Message on {} is not a verification id; sending it to the dead-letter topic",
+					VerificationTopic.NAME);
+			throw new NotAVerificationIdException();
 		}
 		if (verifications.decide(id) == 0) {
 			log.info("Verification {} skipped: unknown or already decided", id);
