@@ -2,6 +2,7 @@
 
 > This describes the code as of the PR #2 merge commit (`dc4624d`). Milestone 5 replaced the
 > send-after-commit and the 503 with a transactional outbox: see [milestone-5.md](milestone-5.md).
+> Milestone 6 added retries with growing waits and a dead-letter topic: see [milestone-6.md](milestone-6.md).
 
 An employer gives a renter a one-time code. The renter gives it to an agent. The agent sends the code and a
 minimum income and gets back only MEETS, DOES_NOT_MEET or NO_DATA, never the income itself. The decision
