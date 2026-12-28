@@ -4,6 +4,7 @@
 #   powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 #
 # It grows with each milestone. Now it checks startup, logins, roles, a real import, share codes and verifications through Kafka,
+# that a message the app cannot process lands in the dead-letter topic without its text leaking,
 # that an import cut off by a hard kill finishes after the app starts again, and that a verification
 # accepted while Kafka is down survives a hard kill (it waits in the outbox) and is decided after a restart.
 
@@ -144,6 +145,34 @@ try {
     Test-Result 'the message is only the id' "$id`t$id" $line
     $out = docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group rental-proof
     Test-Result 'the app reads the topic as group rental-proof' $true ([bool]($out | Select-String -SimpleMatch 'verification-requests'))
+
+    # The dead-letter topic. Expect 3 partitions, not just that it exists: the broker creates a missing
+    # topic on first use too, but with 1. Kafka keeps its topics between runs, so once the topic has 3,
+    # this check cannot notice that the app stopped creating it.
+    $out = docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic verification-requests.DLT
+    Test-Result 'dead-letter topic has 3 partitions' $true ([bool]($out | Select-String -SimpleMatch 'PartitionCount: 3'))
+
+    # A poison message: not a verification id. Its text could be anything, a name or an income, so it
+    # must not reach the log or the dead letter's headers. VerificationKafkaTest checks this too, but
+    # not on the packaged app: without these checks, a problem only the real jar has would be missed.
+    # Keep it at most 36 characters: UUID.fromString's error quotes no more than that, so a longer text
+    # would hide a leak. It is new on every run because old dead letters stay in the topic.
+    $poison = 'poison-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $poison | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic verification-requests
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        # Stack trace headers contain newlines, so one record is many lines: split on our own separator.
+        $out = docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic verification-requests.DLT --from-beginning --formatter-property print.headers=true --formatter-property 'line.separator=<<END>>' --timeout-ms 5000
+        # The outer "$( )" turns "nothing found" into an empty string, so the checks FAIL instead of throwing.
+        $record = "$(($out -join "`n") -split '<<END>>' | Where-Object { $_.Contains($poison) } | Select-Object -First 1)"
+    } until ($record -or (Get-Date) -gt $deadline)
+    Test-Result 'poison message reaches the dead-letter topic' $true ([bool]$record)
+    # The "cause" header is our exception; kafka_dlt-exception-fqcn only names Spring's wrapper around it.
+    Test-Result 'dead letter says why' $true ($record.Contains('kafka_dlt-exception-cause-fqcn:dev.rentalproof.verification.NotAVerificationIdException,'))
+    Test-Result 'dead letter has the text only as its value' 1 ([regex]::Matches($record, $poison).Count)
+    # The first check only shows we are reading the right log, so that "not found" below means something.
+    Test-Result 'app log shows the rejection' $true ([bool](Get-Content target/app.log | Select-String -SimpleMatch 'is not a verification id'))
+    Test-Result 'poison text is not in the app logs' 0 @(Get-Content target/app.log, target/app-error.log | Select-String -SimpleMatch $poison).Count
 
     # A hard kill partway through a big import. Stop-Process -Force gives the app no chance to tidy up,
     # the same as a crash or power cut.
