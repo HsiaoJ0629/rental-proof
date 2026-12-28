@@ -1,11 +1,13 @@
 package dev.rentalproof.verification;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,6 +15,7 @@ import java.util.UUID;
 
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.common.header.Header;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -45,6 +48,8 @@ import dev.rentalproof.TestcontainersConfiguration;
 class VerificationKafkaTest {
 
 	private static final String UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+	private static final String NOT_AN_ID = "is not a verification id; sending it to the dead-letter topic";
 
 	@Autowired
 	MockMvc mvc;
@@ -84,39 +89,76 @@ class VerificationKafkaTest {
 	}
 
 	@Test
-	void unknownAndMalformedMessagesAreSkipped(CapturedOutput output) throws Exception {
-		seedPayroll();
-		String unknown = UUID.randomUUID().toString();
-		kafka.send("verification-requests", unknown, unknown).get();
-		kafka.send("verification-requests", "not-a-uuid", "not-a-uuid").get();
+	void aMalformedValueGoesToTheDeadLetterTopicOnceWithoutRetries(CapturedOutput output) throws Exception {
+		String key = "poison-" + UUID.randomUUID();
+		// At most 36 characters, or UUID.fromString would not quote it and a leak through the exception
+		// could not be seen.
+		String value = "bad-" + System.nanoTime();
+		// Not partition 0, so a dead letter that ignores the original partition is noticed.
+		kafka.send("verification-requests", 2, key, value).get();
 
-		String skippedUnknown = "Verification " + unknown + " skipped";
-		String skippedBad = "is not a verification id; skipped";
-		await().atMost(Duration.ofSeconds(10))
-			.until(() -> output.getAll().contains(skippedUnknown) && output.getAll().contains(skippedBad));
-		// No retries on either path: both counts must stay at exactly 1.
-		await().during(Duration.ofSeconds(2))
-			.atMost(Duration.ofSeconds(5))
-			.until(() -> count(output.getAll(), skippedUnknown) == 1 && count(output.getAll(), skippedBad) == 1);
-		assertThat(output.getAll()).doesNotContain("not-a-uuid");
+		List<ConsumerRecord<String, String>> mine = withKey(deadLettersUpTo(key), key);
+
+		assertThat(mine).hasSize(1);
+		assertThat(mine.get(0).value()).isEqualTo(value);
+		assertThat(mine.get(0).partition()).isEqualTo(2);
+		for (Header header : mine.get(0).headers()) {
+			assertThat(new String(header.value(), StandardCharsets.UTF_8)).as(header.key()).doesNotContain(value);
+		}
+		assertThat(count(output.getAll(), NOT_AN_ID)).isEqualTo(1);
+		assertThat(output.getAll()).doesNotContain(value, key);
+	}
+
+	@Test
+	void aMessageWithNoValueGoesToTheDeadLetterTopicWithoutAnError(CapturedOutput output) throws Exception {
+		String key = "tombstone-" + UUID.randomUUID();
+		kafka.send("verification-requests", key, null).get();
+
+		List<ConsumerRecord<String, String>> mine = withKey(deadLettersUpTo(key), key);
+
+		assertThat(mine).hasSize(1);
+		assertThat(mine.get(0).value()).isNull();
+		assertThat(count(output.getAll(), NOT_AN_ID)).isEqualTo(1);
+		// Only errors about this topic: an unrelated ERROR line from another bean must not fail this test.
+		assertThat(output.getAll().lines().filter(l -> l.contains(" ERROR ") && l.contains(VerificationTopic.NAME)))
+			.isEmpty();
+		assertThat(output.getAll()).doesNotContain(key);
+	}
+
+	@Test
+	void anUnknownIdIsSkippedAndNeverDeadLettered(CapturedOutput output) throws Exception {
+		String unknown = UUID.randomUUID().toString();
+		String poison = "poison-" + UUID.randomUUID();
+		kafka.send("verification-requests", 1, unknown, unknown).get();
+		// Same partition, so it is handled after the unknown id: once it is in the dead-letter topic, an
+		// unknown id that was going there would already be there.
+		kafka.send("verification-requests", 1, poison, "not-a-uuid").get();
+
+		assertThat(withKey(deadLettersUpTo(poison), unknown)).isEmpty();
+		assertThat(count(output.getAll(), "Verification " + unknown + " skipped")).isEqualTo(1);
+	}
+
+	@Test
+	void aValidVerificationAfterPoisonMessagesIsStillDecided() throws Exception {
+		seedPayroll();
+		// One on every partition, so the valid message is behind one of them.
+		for (int partition = 0; partition < 3; partition++) {
+			kafka.send("verification-requests", partition, "poison-" + UUID.randomUUID(), "not-a-uuid").get();
+		}
 
 		requestAndWait("75000");
 	}
 
 	@Test
-	void aMessageWithNoValueIsSkippedWithoutAnError(CapturedOutput output) throws Exception {
-		String key = "tombstone-" + UUID.randomUUID();
-		kafka.send("verification-requests", key, null).get();
+	void aFailedSendLogsNoKeyOrValue(CapturedOutput output) {
+		String key = "too-big-" + UUID.randomUUID();
+		// Bigger than the producer accepts, so it never reaches the shared topic.
+		String value = "SECRET" + "x".repeat(2_000_000);
 
-		await().atMost(Duration.ofSeconds(10)).until(() -> output.getAll().contains("is not a verification id; skipped"));
-		// Give a retry or the error handler time to show up: the count must stay at exactly 1.
-		await().during(Duration.ofSeconds(2))
-			.atMost(Duration.ofSeconds(5))
-			.until(() -> count(output.getAll(), "is not a verification id; skipped") == 1);
-		// Only errors about this topic: an unrelated ERROR line from another bean must not fail this test.
-		assertThat(output.getAll().lines().filter(l -> l.contains(" ERROR ") && l.contains(VerificationTopic.NAME)))
-			.isEmpty();
-		assertThat(output.getAll()).doesNotContain(key);
+		assertThatThrownBy(() -> kafka.send("verification-requests", key, value).get())
+			.hasStackTraceContaining("RecordTooLargeException");
+
+		assertThat(output.getAll()).contains("Exception thrown when sending").doesNotContain(key, "SECRET");
 	}
 
 	@Test
@@ -180,6 +222,30 @@ class VerificationKafkaTest {
 					"$.status")));
 
 		assertThat(output.getAll()).doesNotContain(code, "80123.45", "70123.45", "199999.00", "Test Person");
+	}
+
+	// Reads the dead-letter topic until a record with this key arrives, then 2 s longer so that a second
+	// copy would be seen too. Returns everything read.
+	private List<ConsumerRecord<String, String>> deadLettersUpTo(String key) {
+		try (Consumer<String, String> reader = consumerFactory.createConsumer("dlt-reader-" + UUID.randomUUID(),
+				null)) {
+			reader.subscribe(List.of("verification-requests.DLT"));
+			List<ConsumerRecord<String, String>> all = new ArrayList<>();
+			await("a dead-letter record with key " + key).atMost(Duration.ofSeconds(15)).until(() -> {
+				reader.poll(Duration.ofMillis(200)).forEach(all::add);
+				return !withKey(all, key).isEmpty();
+			});
+			long end = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+			while (System.nanoTime() < end) {
+				reader.poll(Duration.ofMillis(200)).forEach(all::add);
+			}
+			return all;
+		}
+	}
+
+	private static List<ConsumerRecord<String, String>> withKey(List<ConsumerRecord<String, String>> records,
+			String key) {
+		return records.stream().filter(r -> key.equals(r.key())).toList();
 	}
 
 	private static int count(String text, String part) {

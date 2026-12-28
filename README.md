@@ -12,7 +12,7 @@ All data is made up.
 |---|---|
 | **Spring Batch** | Imports large payroll files in chunks of 1,000 rows. Each chunk is saved with its row errors and counters in one transaction. Bad rows are kept with a reason instead of failing the file. |
 | **Crash recovery** | After a stop or a hard kill, cut-off imports carry on from their last saved chunk when the app starts again. No row is counted twice. |
-| **Kafka** | Verifications are decided in the background. The request writes the verification and an outbox row in one transaction (the agent gets 202). A relay reads the outbox with `FOR UPDATE SKIP LOCKED`, sends to Kafka and deletes the row once Kafka acknowledges. Delivery is at-least-once and the consumer is idempotent. |
+| **Kafka** | Verifications are decided in the background. The request writes the verification and an outbox row in one transaction (the agent gets 202). A relay reads the outbox with `FOR UPDATE SKIP LOCKED`, sends to Kafka and deletes the row once Kafka acknowledges. Delivery is at-least-once and the consumer is idempotent. Most failed messages are retried with growing waits; those that still fail, and poison messages, go to a dead-letter topic. |
 | **PostgreSQL** | Flyway migrations and unique constraints. Every insert that can be retried uses `ON CONFLICT DO NOTHING`. Share codes are stored only as hashes. |
 | **Security** | Employers and agents have separate roles. The employer is always taken from the login, never from the request. A request for another employer's data looks the same as a request for data that doesn't exist. |
 
@@ -33,11 +33,11 @@ the code never checks its own work:
 After a milestone, **milestone-breaker** ([.claude/agents/milestone-breaker.md](.claude/agents/milestone-breaker.md))
 tries to break it and may only report problems it proved by running something.
 [scripts/prove.ps1](scripts/prove.ps1) must pass before every commit. It builds from scratch, starts the
-real app, runs every flow, then kills the app in the middle of a 200,000-row import and checks that the
+real app, runs the main flows (including a check that a poison message reaches the dead-letter topic), then kills the app in the middle of a 200,000-row import and checks that the
 import finishes correctly after a restart.
 
-**What the checks caught.** [docs/ai-workflow.md](docs/ai-workflow.md) lists every mistake the AI made
-and what found it. Some highlights:
+**What the checks caught.** [docs/ai-workflow.md](docs/ai-workflow.md) lists the recorded mistakes
+and what found them. Some highlights:
 - In Milestone 2, all the normal tests passed while five real bugs were still there:
   - a deadlock between two uploads
   - names and incomes written to the log
@@ -52,6 +52,8 @@ and what found it. Some highlights:
 - In Milestone 5, the critic ran the plan's SQL and tests before any code was written and found handoff bugs
   (for example `count(*) ... for update` is a PostgreSQL error), and a mutation showed a shutdown test
   could not tell which of two waits made it pass. [docs/milestone-5.md](docs/milestone-5.md) lists what is still weak.
+- In Milestone 6, a replay planned for the docs piped the id from PowerShell. With a UTF-8 console that adds an
+  invisible byte-order mark, so a valid id became a poison message. The critic proved it on the real app.
 
 ## Run it
 
@@ -69,7 +71,7 @@ powershell -ExecutionPolicy Bypass -File scripts/prove.ps1
 ```
 
 Each milestone has a walkthrough with requests to try and exercises that break the code on purpose:
-[1 Skeleton](docs/milestone-1.md) · [2 Import](docs/milestone-2.md) · [3 Verification](docs/milestone-3.md) · [4 Crash recovery](docs/milestone-4.md) · [5 Outbox](docs/milestone-5.md).
+[1 Skeleton](docs/milestone-1.md) · [2 Import](docs/milestone-2.md) · [3 Verification](docs/milestone-3.md) · [4 Crash recovery](docs/milestone-4.md) · [5 Outbox](docs/milestone-5.md) · [6 Dead letters](docs/milestone-6.md).
 
 ## Known limits
 
